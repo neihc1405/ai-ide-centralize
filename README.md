@@ -1,10 +1,10 @@
-# ai-centralize (v0.8)
+# ai-centralize (v0.9)
 
 CLI chat trong terminal kiểu Claude Code, chọn được model của **Claude** và **Gemini** (dùng hạn mức gói Pro, không API key):
 
 - **3 chế độ** (Shift+Tab): chat · **orchestrator** (model mạnh lập kế hoạch, model rẻ thực thi để tiết kiệm token) · **agent** (đọc/sửa file, chạy lệnh, có hỏi phép).
 - **Workspace** chat riêng: phiên, thư mục, ghi chú, model riêng cho từng dự án.
-- **Đổi model giữa chừng vẫn liền mạch**: model mới nhận tóm tắt chạy + tin gần nhất.
+- **Đổi model giữa chừng vẫn đúng ý**: sổ nhiệm vụ chép nguyên văn ràng buộc của bạn và ghi các quyết định đã chốt. Mọi model (chat, planner, executor, người duyệt, agent) đều nhận cùng một gói bàn giao, và lượt đầu sau khi đổi model được soát theo từng ràng buộc.
 - **Skill, plugin, marketplace** cùng định dạng Claude Code, chạy được với cả Gemini.
 - Giao diện kiểu Claude Code: câu hỏi hiện thành dải `❯` nền xám, câu trả lời mở đầu bằng `●`, bảng có viền đầy đủ, dòng `✻ Đã nghĩ 4s · xong lúc 12:10` cuối mỗi lượt, thao tác của agent gộp thành một dòng (`Đọc 3 file · Chạy 2 lệnh shell · 1 lỗi`), orchestrator thu gọn (Ctrl+O để xem chi tiết).
 - **Duyệt rồi mới trả kết quả**: orchestrator chấm câu trả lời (đúng, đủ, đúng trọng tâm, code chạy được); chưa đạt thì sửa và duyệt lại, tối đa 2 vòng. Chat tự soát bằng model nhỏ khi câu trả lời có code hoặc dài.
@@ -160,6 +160,7 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 | `/export [file.md]` | Xuất hội thoại ra markdown |
 | `/copy` | Chép câu trả lời gần nhất vào clipboard |
 | `/doctor` | Kiểm tra claude, agy (phiên bản), hạn mức, thư mục dữ liệu, AIC.md |
+| `/ledger [pin\|drop\|update\|clear]` | Sổ nhiệm vụ: ràng buộc nguyên văn, quyết định, file… |
 | `/update` | Cập nhật lên bản mới nhất |
 | `/status`, `/clear`, `/help` | |
 | `/exit` (hoặc `exit`, `quit`, `:q`, Ctrl+D) | Thoát, lưu phiên |
@@ -178,13 +179,53 @@ Trong REPL: `/ws` (menu), `/ws new <tên> [thư mục]`, `/ws <tên>` để đ�
 `/ws dir <thư mục>`, `/ws notes <ghi chú>`, `/ws set model claude:opus` (model riêng; `/ws set clear` để bỏ).
 Mở `aic` trong thư mục đã gắn với một workspace thì tự vào workspace đó. Phiên cũ (trước 0.6) nằm trong `default`.
 
-## Đổi model giữa chừng vẫn liền mạch
+## Đổi model giữa chừng vẫn liền mạch: sổ nhiệm vụ
 
-Đổi `/model`, đổi chế độ (chat ↔ orchestrator ↔ agent) hay planner → executor, model mới nhận **tóm tắt chạy** (mục tiêu, quyết định,
-thông tin quan trọng, việc còn mở) + nguyên văn các tin gần nhất, kèm lời dặn tiếp nối tự nhiên, thay vì cả hội thoại.
-Tóm tắt được cập nhật nền bằng model rẻ (claude:haiku) chỉ khi hội thoại đã dài. Mỗi lần đổi có một dòng báo:
-`↪ claude:haiku → agy:gemini-… · mang theo tóm tắt + 7 tin gần nhất (~3.5k token)`.
-Executor của orchestrator nhận kế hoạch, ghi chú của planner, kết quả bước liền trước (nguyên văn) và các bước cũ hơn (rút gọn).
+Bản tóm tắt viết tự do giữ được "sự kiện" nhưng hay đánh rơi **quy tắc, ràng buộc và quyết định ngầm**. Vì thế model nhận bàn giao dễ làm sai ý người dùng: ví dụ đã dặn "chỉ dùng POSIX sh" mà executor vẫn viết `#!/bin/bash`.
+
+Từ 0.9, mỗi phiên có một **sổ nhiệm vụ** dùng chung cho mọi model:
+
+| Mục | Cách ghi |
+|---|---|
+| Ràng buộc của người dùng | **Chép nguyên văn** câu có "phải / không được / luôn / đừng / chỉ dùng / từ giờ / must / never…" bằng heuristic, không tốn token. Model nhỏ chỉ được đề xuất câu trích có thật trong tin của bạn. |
+| Đã chốt (kèm lý do), thông tin đã xác lập, tên gọi, file/code, việc còn mở | claude:haiku cập nhật kiểu **chỉ thêm hoặc sửa**, không viết lại cả bản, nên không bị tóm tắt chồng tóm tắt. File đính kèm không gửi cho bước này. |
+| Giả định của executor | Executor ghi trong khối `<aic-notes>` (ẩn khỏi màn hình), aic đưa vào sổ. |
+| File agent đã sửa, lệnh đã chạy | Lấy từ thao tác thật của agent; các model khác cũng thấy. |
+
+**Gói bàn giao** dùng cùng một định dạng cho claude và agy. Nó đi kèm lượt đầu tiên sau khi đổi model, và mọi lượt planner → executor → người sửa của orchestrator. Gói gồm:
+- yêu cầu ban đầu, nguyên văn
+- ràng buộc, nguyên văn
+- những gì đã chốt
+- thông tin đã xác lập
+- file liên quan
+- việc còn mở
+- code gần nhất, nguyên văn (khi hội thoại đã dài)
+
+Lịch sử gửi cho model ghi rõ lượt nào do model nào trả lời.
+
+- Đổi model mà sổ chưa có phần mới: aic cập nhật sổ ngay (1 lượt haiku, khoảng 1.6k token vào, 0.7k ra, 6 giây), rồi báo
+  `↪ claude:haiku → agy:gemini-… · mang theo 5 tin gần nhất + sổ nhiệm vụ (1 ràng buộc)`.
+- **Kiểm tra sau bàn giao:** ở lượt đầu sau khi đổi model, nếu sổ có ràng buộc thì câu trả lời được soát theo **từng ràng buộc** (`Vi phạm [C2]: …`). Vi phạm thì model viết lại. Người duyệt của orchestrator cũng kiểm từng ràng buộc; vi phạm bất kỳ cái nào là chưa đạt.
+- Lệnh `/ledger`:
+  - `/ledger`: xem sổ
+  - `/ledger pin <câu>`: ghim thêm ràng buộc
+  - `/ledger drop C2`: bỏ một mục
+  - `/ledger update`: cập nhật ngay
+  - `/ledger clear`: xoá sổ
+
+**Đo thật** trên 10 hội thoại. Mỗi hội thoại đặt ràng buộc ở lượt đầu, chen một tài liệu dài, rồi đổi haiku ↔ gemini hoặc chuyển sang orchestrator. Câu trả lời cuối được chấm tự động bằng regex. Chạy với `/review off` để chỉ đo phần bàn giao:
+
+| | Đạt | Trượt |
+|---|---|---|
+| 0.8 | 8/10 | 2 bài orchestrator: executor chỉ thấy 3.000 ký tự cuối, mất ràng buộc "POSIX sh" và "không dùng panic" |
+| 0.9, lần 1 | 10/10 | |
+| 0.9, lần 2 | 9/10 | Bài VND: mọi giá đều tính bằng VND, nhưng câu trả lời có nhắc "giá thường tính theo USD", nên regex chấm trượt |
+
+Chạy lại: `python3 eval/handoff-eval.py dist/cli.js <nhãn>` (tốn hạn mức thật, khoảng 40 lượt gọi).
+
+Chi phí thêm:
+- Mỗi lần cập nhật sổ: 1 lượt haiku (khoảng 1.6k token vào, 0.7k ra).
+- Mỗi lượt có gói bàn giao: thêm khoảng 200–500 token.
 
 ## Thoát
 

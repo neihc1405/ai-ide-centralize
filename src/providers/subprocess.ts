@@ -33,7 +33,11 @@ export function findCommand(cmd: string): string | undefined {
  */
 export function flattenMessages(messages: ChatMessage[]): string {
   if (messages.length === 1) return messages[0]!.content;
-  const past = messages.slice(0, -1).map((m) => `<${m.role}>\n${m.content}\n</${m.role}>`).join("\n");
+  // ghi rõ model nào đã trả lời lượt nào: model mới biết đó là phần hội thoại nó tiếp nối
+  const past = messages
+    .slice(0, -1)
+    .map((m) => `<${m.role}${m.model ? ` model="${m.model}"` : ""}>\n${m.content}\n</${m.role}>`)
+    .join("\n");
   const last = messages[messages.length - 1]!.content;
   return `Lịch sử hội thoại trước đó:\n${past}\n\nTin nhắn mới của người dùng:\n${last}`;
 }

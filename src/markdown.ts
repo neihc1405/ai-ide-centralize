@@ -180,7 +180,7 @@ export class MarkdownStream {
   }
 
   private showPartial(): void {
-    if (!this.live || this.table.length || !this.buf) return;
+    if (!this.live || this.table.length || !this.buf || this.hidden || this.buf.trimStart().startsWith("<")) return;
     if (!this.inCode && !this.buf.trim()) return;
     // chỉ in thô phần mới; phần cũ đã có trên màn hình
     const add = this.buf.slice(this.partialShown.length);
@@ -216,8 +216,19 @@ export class MarkdownStream {
     this.lastBlank = false;
   }
 
+  /** Đang trong khối <aic-notes> (ghi chú nội bộ của executor): không hiện. */
+  private hidden = false;
+
   private completeLine(line: string): void {
     this.clearPartial();
+    if (/^\s*<aic-notes>/i.test(line)) {
+      this.hidden = !/<\/aic-notes>/i.test(line);
+      return;
+    }
+    if (this.hidden) {
+      if (/<\/aic-notes>/i.test(line)) this.hidden = false;
+      return;
+    }
     if (/^\s*```/.test(line)) {
       this.flushTable();
       if (!this.inCode) {

@@ -1,5 +1,6 @@
 import type { ModelRef } from "./providers/registry.js";
 import type { ChatMessage, ChatRequest, ChatResult, ToolsMode } from "./providers/types.js";
+import { splitNotes } from "./ledger.js";
 
 export interface PlanStep {
   id: number;
@@ -44,6 +45,12 @@ export interface OrchestratorOptions {
   skipPlan?: boolean;
   /** Sau mỗi lần duyệt (để CLI hiện kết quả vào khối tiến trình). */
   onReview?: (key: string, round: number, r: Review) => void;
+  /** Gói bàn giao từ sổ nhiệm vụ (ràng buộc nguyên văn, quyết định…): gửi cho planner, executor, người sửa. */
+  packet?: string;
+  /** Danh sách ràng buộc "[C1] …" để người duyệt kiểm từng cái. */
+  constraints?: string;
+  /** Giả định / khác kế hoạch executor tự ghi lại (khối <aic-notes>). */
+  onNotes?: (notes: string[]) => void;
   maxSteps?: number;
   /** Chỉ dẫn thêm cho planner. */
   plannerNotes?: string;
@@ -66,7 +73,12 @@ Quy tắc:
 "notes": bối cảnh và quyết định chung mà EXECUTOR cần biết ở mọi bước (≤ 60 từ, có thể rỗng).`;
 
 const EXECUTOR_SYSTEM = `Bạn là EXECUTOR. Thực hiện đúng bước được giao, chính xác và ngắn gọn.
-{TOOLS} Không làm các bước khác. Trả lời bằng ngôn ngữ của người dùng, dùng markdown khi cần.`;
+{TOOLS} Không làm các bước khác. Tuân thủ mọi ràng buộc của người dùng trong phần bàn giao (nếu có). Trả lời bằng ngôn ngữ người dùng yêu cầu, dùng markdown khi cần.
+Nếu bạn phải TỰ GIẢ ĐỊNH điều gì hoặc làm KHÁC kế hoạch, thêm ở cuối đúng khối sau (không có thì bỏ qua):
+<aic-notes>
+- Giả định: …
+- Khác kế hoạch: …
+</aic-notes>`;
 
 const EXEC_CAP: Record<ToolsMode, string> = {
   off: "EXECUTOR chỉ trả lời bằng chữ, không đọc file hay chạy lệnh được.",
@@ -82,7 +94,8 @@ const EXEC_TOOLS: Record<ToolsMode, string> = {
 export const REVIEW_SYSTEM = `Bạn là người DUYỆT kết quả. Chấm câu trả lời theo 4 tiêu chí: ĐÚNG (không sai kiến thức, logic, số liệu), ĐỦ (làm hết các ý của yêu cầu), ĐÚNG TRỌNG TÂM (trả lời đúng câu hỏi), CODE CHẠY ĐƯỢC (nếu có code: cú pháp, import, trường hợp biên, lệnh đúng).
 Chỉ bắt lỗi thật, bỏ qua văn phong và độ dài. Trả lời DUY NHẤT một JSON, không markdown:
 {"pass": boolean, "score": số 0-10, "issues": [tối đa 5 câu ngắn, cụ thể], "fix": "chỉ dẫn sửa cụ thể ≤ 80 từ, rỗng nếu pass", "replan": boolean}
-pass = true khi score ≥ 8 và không có lỗi nghiêm trọng. replan = true chỉ khi cách tiếp cận sai từ gốc, phải làm lại từ đầu.`;
+pass = true khi score ≥ 8 và không có lỗi nghiêm trọng. replan = true chỉ khi cách tiếp cận sai từ gốc, phải làm lại từ đầu.
+Nếu có danh sách RÀNG BUỘC của người dùng: kiểm TỪNG ràng buộc; vi phạm bất kỳ ràng buộc nào thì pass = false, score ≤ 6, issue ghi "Vi phạm [Cx]: …".`;
 
 const FIX_SYSTEM = `Bạn sửa câu trả lời theo nhận xét của người duyệt. Trả về BẢN HOÀN CHỈNH đã sửa cho người dùng (giữ nguyên phần đúng, không bình luận, không nhắc đến việc duyệt hay sửa). Dùng markdown khi cần.`;
 
@@ -214,6 +227,8 @@ export async function runOrchestrated(
   const ctx = opts.context ? `\n\n${opts.context}` : "";
   const rounds = opts.rounds ?? 2;
   const review = opts.review !== false;
+  // Gói bàn giao đi kèm mọi lượt (planner, executor, người sửa): ràng buộc không bị rơi khi cắt ngữ cảnh.
+  const pk = opts.packet ? `${opts.packet}\n\n` : "";
   let planRound = 0;
 
   const makePlan = async (extra = ""): Promise<Plan> => {
@@ -225,7 +240,7 @@ export async function runOrchestrated(
       system:
         PLANNER_SYSTEM.replace("{MAX}", String(maxSteps)).replace("{EXEC_CAP}", EXEC_CAP[tools]) +
         (opts.plannerNotes ? `\nChỉ dẫn thêm từ người dùng: ${opts.plannerNotes}` : "") + ctx,
-      messages: [{ role: "user", content: `${historyContext(history, 8000)}Nhiệm vụ:\n${task}${extra}` }],
+      messages: [{ role: "user", content: `${pk}${historyContext(history, 8000)}Nhiệm vụ:\n${task}${extra}` }],
       maxTokens: 2048,
       signal: opts.signal,
       tools: tools === "off" ? "off" : "read",
@@ -271,7 +286,7 @@ export async function runOrchestrated(
             {
               role: "user",
               content:
-                `${historyContext(history, 3000)}Yêu cầu gốc: ${task}\nMục tiêu: ${plan.goal}${notes}\n\n` +
+                `${pk}${historyContext(history, 3000)}Yêu cầu gốc: ${task}\nMục tiêu: ${plan.goal}${notes}\n\n` +
                 (n > 1 ? `Kế hoạch:\n${planText}\n\n` : "") +
                 (prev ? `${prev}\n\n` : "") +
                 `## Việc của bạn${n > 1 ? `: bước ${step.id}: ${step.title}` : ""}\n${step.instruction}${last && n > 1 ? LAST_STEP : ""}`,
@@ -280,7 +295,9 @@ export async function runOrchestrated(
           signal: opts.signal,
         },
       );
-      results.push(res.text);
+      const split = splitNotes(res.text);
+      if (split.notes.length) opts.onNotes?.(split.notes);
+      results.push(split.text);
     }
     return { answer: results[results.length - 1] ?? "", results };
   };
@@ -291,7 +308,7 @@ export async function runOrchestrated(
 
   const reviews: Review[] = [];
   let fixes = 0;
-  if (!review || !reviewWorthy(answer)) {
+  if (!review || (!reviewWorthy(answer) && !opts.constraints)) {
     if (review) reviews.push({ pass: true, score: 0, issues: [], fix: "", skipped: true });
     return { plan, answer, steps: results, reviews, fixes };
   }
@@ -302,7 +319,14 @@ export async function runOrchestrated(
     const rev = await run({ kind: "review", key, label: `Duyệt lần ${round}`, spin: "Đang duyệt kết quả", final: false }, planner, {
       model: planner.model,
       system: REVIEW_SYSTEM,
-      messages: [{ role: "user", content: `Yêu cầu của người dùng:\n${task}\n\nCâu trả lời cần duyệt:\n${clip(answer, 24000)}` }],
+      messages: [
+        {
+          role: "user",
+          content:
+            (opts.constraints ? `RÀNG BUỘC của người dùng (kiểm từng cái):\n${opts.constraints}\n\n` : "") +
+            `Yêu cầu của người dùng:\n${task}\n\nCâu trả lời cần duyệt:\n${clip(answer, 24000)}`,
+        },
+      ],
       maxTokens: 1024,
       effort: "low", // chỉ chấm điểm: không cần suy nghĩ dài
       signal: opts.signal,
@@ -331,13 +355,13 @@ export async function runOrchestrated(
         {
           role: "user",
           content:
-            `Yêu cầu gốc của người dùng:\n${task}\n\nCâu trả lời hiện tại:\n${clip(answer, 20000)}\n\n` +
+            `${pk}Yêu cầu gốc của người dùng:\n${task}\n\nCâu trả lời hiện tại:\n${clip(answer, 20000)}\n\n` +
             `Người duyệt chấm ${r.score}/10, các vấn đề:\n${issues || "- (không nêu cụ thể)"}\n\nCách sửa: ${r.fix || "sửa các vấn đề trên"}`,
         },
       ],
       signal: opts.signal,
     });
-    if (fix.text.trim()) answer = fix.text.trim();
+    if (fix.text.trim()) answer = splitNotes(fix.text).text;
   }
   return { plan, answer: best.answer, steps: results, reviews, fixes };
 }

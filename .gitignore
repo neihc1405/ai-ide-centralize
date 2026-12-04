@@ -5,3 +5,4 @@ dist/
 scratch/
 .DS_Store
 *.log
+eval/run/

@@ -5,6 +5,8 @@ export type Role = "user" | "assistant";
 export interface ChatMessage {
   role: Role;
   content: string;
+  /** Model đã viết tin này (chỉ với tin của trợ lý). */
+  model?: string;
 }
 
 export interface Usage {

@@ -18,6 +18,8 @@ export interface Session {
   summary?: { text: string; upto: number };
   /** Model trả lời lượt gần nhất (để biết khi nào đổi model). */
   lastModel?: string;
+  /** Sổ nhiệm vụ: ràng buộc nguyên văn, quyết định, file… dùng chung cho mọi model. */
+  ledger?: import("./ledger.js").Ledger;
   /** Số tin trong history lúc lượt agent gần nhất kết thúc (agent tự nhớ phần trước đó). */
   agentUpto?: number;
 }

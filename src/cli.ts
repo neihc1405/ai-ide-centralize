@@ -29,11 +29,15 @@ import { MarkdownStream, renderMarkdown } from "./markdown.js";
 import { Spinner } from "./spinner.js";
 import { Tracer } from "./trace.js";
 import { Registry, formatRef, type ModelRef } from "./providers/registry.js";
-import type { ChatMessage, ChatRequest, ChatResult } from "./providers/types.js";
+import type { ChatMessage, ChatRequest, ChatResult, Usage } from "./providers/types.js";
 import { pick } from "./picker.js";
 import { c, cols, fit, fmtNum, fmtSec, out, promptBar, turnFooter } from "./ui.js";
 import { quotaLine, quotaReport, refreshAgy } from "./quota.js";
 import { loadMemory } from "./memory.js";
+import {
+  addArtifact, addAssumptions, constraintList, dropEntry, emptyLedger, isEmptyLedger, latestCode, ledgerMarkdown,
+  pinConstraint, renderPacket, scanConstraints, splitNotes, updateLedger, type Ledger,
+} from "./ledger.js";
 import { CONFIG_DIR, EFFORTS, type Effort } from "./config.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -67,6 +71,7 @@ const COMMANDS: { name: string; args?: string; desc: string }[] = [
   { name: "/status", desc: "Xem cấu hình hiện tại" },
   { name: "/usage", desc: "% hạn mức gói còn lại (5 giờ, tuần) + token đã dùng" },
   { name: "/effort", args: "[low|medium|high|xhigh|max|auto]", desc: "Mức suy nghĩ của model (--effort)" },
+  { name: "/ledger", args: "[pin|drop|update|clear]", desc: "Sổ nhiệm vụ: ràng buộc nguyên văn, quyết định, file… mọi model đều nhận khi bàn giao" },
   { name: "/init", desc: "Phân tích dự án, tạo AIC.md (ghi nhớ dự án luôn gửi kèm)" },
   { name: "/export", args: "[file.md]", desc: "Xuất hội thoại ra file markdown" },
   { name: "/copy", desc: "Chép câu trả lời gần nhất vào clipboard" },
@@ -192,22 +197,61 @@ class App {
    * Ngữ cảnh cho lượt mới (tóm tắt chạy + tin gần nhất). Đổi model so với lượt trước thì báo một dòng
    * và trả switched = true để thêm lời dặn "tiếp nối tự nhiên".
    */
-  async handoff(label: string, history: ChatMessage[]): Promise<{ h: Handoff; switched: boolean }> {
+  /** Ghi token của lượt gọi phụ (cập nhật sổ) vào /usage và /trace. */
+  auxUsage(phase: string): (u: Usage, ms: number) => void {
+    const model = formatRef(this.cheapRef());
+    return (u, ms) => {
+      this.usage.add(model, u);
+      this.tracer.add({ phase, model, wallMs: ms, inputTokens: u.inputTokens, outputTokens: u.outputTokens, cachedTokens: u.cachedTokens, chars: 0 });
+    };
+  }
+
+  /** Sổ nhiệm vụ của phiên (tạo khi cần). */
+  ledger(): Ledger {
+    return (this.session.ledger ??= emptyLedger());
+  }
+
+  /**
+   * Chuẩn bị ngữ cảnh cho model sắp trả lời:
+   *  - hội thoại (nguyên văn nếu ngắn, tóm tắt + tin gần nhất nếu dài),
+   *  - gói bàn giao từ sổ nhiệm vụ: ràng buộc nguyên văn, quyết định, file, code gần nhất.
+   * Đổi model mà sổ chưa cập nhật phần mới: cập nhật ngay bằng model nhỏ trước khi bàn giao.
+   */
+  async handoff(label: string, history: ChatMessage[]): Promise<{ h: Handoff; switched: boolean; packet: string }> {
     if (this.summaryJob) {
-      const sp = new Spinner("Đang cập nhật tóm tắt ngữ cảnh").start();
+      const sp = new Spinner("Đang cập nhật sổ nhiệm vụ").start();
       await this.summaryJob.catch(() => {});
       sp.clear();
     }
-    const h = buildHandoff(this.session, history);
+    const l = this.ledger();
+    scanConstraints(l, history);
     const prev = this.session.lastModel;
     const switched = Boolean(prev && prev !== label && history.length > 1);
-    if (switched)
+    if (switched && history.length - l.upto >= 3 && history.length >= 4) {
+      const sp = new Spinner("Đang bàn giao ngữ cảnh", formatRef(this.cheapRef())).start();
+      try {
+        await updateLedger(l, history.slice(0, -1), this.cheapRef(), this.auxUsage("Bàn giao: cập nhật sổ"));
+      } catch {
+        /* vẫn bàn giao bằng phần heuristic */
+      }
+      sp.clear();
+    }
+    const h = buildHandoff(this.session, history);
+    const packet =
+      isEmptyLedger(l) && !switched
+        ? ""
+        : renderPacket(l, { code: h.summarized ? latestCode(history) : undefined, from: switched ? prev : undefined });
+    if (switched) {
+      const kept = [l.constraints.length && `${l.constraints.length} ràng buộc`, l.decisions.length && `${l.decisions.length} quyết định`]
+        .filter(Boolean)
+        .join(", ");
       out(
         c.gray(
-          `  ↪ ${prev} → ${label} · mang theo ${h.summarized ? "tóm tắt + " : ""}${h.recent} tin gần nhất (~${fmtNum(h.tokens)} token)\n`,
+          `  ↪ ${prev} → ${label} · mang theo ${h.summarized ? "tóm tắt + " : ""}${h.recent} tin gần nhất${kept ? ` + sổ nhiệm vụ (${kept})` : ""} (~${fmtNum(h.tokens + Math.ceil(packet.length / 4))} token)\n`,
         ),
       );
-    return { h, switched };
+    }
+    return { h, switched, packet };
   }
 
   /** Sau mỗi lượt: lưu phiên, tóm tắt nền nếu hội thoại đã dài. */
@@ -219,13 +263,24 @@ class App {
 
   /** Tóm tắt chạy nền nếu hội thoại đã dài (sau mỗi lượt, khi mở lại phiên). */
   kickSummary(): void {
-    if (!this.summaryJob && needsSummary(this.session, this.history)) {
-      const ref = this.cheapRef();
-      this.summaryJob = updateSummary(this.session, this.history.slice(), ref)
-        .then(() => this.save())
-        .catch(() => {})
-        .finally(() => (this.summaryJob = undefined));
-    }
+    if (this.summaryJob) return;
+    const l = this.ledger();
+    scanConstraints(l, this.history);
+    const fresh = this.history.slice(l.upto);
+    const freshChars = fresh.reduce((a, m) => a + m.content.length, 0);
+    // Sổ nhiệm vụ: cập nhật nền mỗi ~3 lượt hoặc khi có nhiều nội dung mới (model nhỏ, chỉ trả phần thay đổi).
+    const ledgerDue = this.history.length >= 4 && (fresh.length >= 6 || freshChars > 8000);
+    const summaryDue = needsSummary(this.session, this.history);
+    if (!ledgerDue && !summaryDue) return;
+    const ref = this.cheapRef();
+    const hist = this.history.slice();
+    this.summaryJob = (async () => {
+      if (ledgerDue) await updateLedger(l, hist, ref, this.auxUsage("Cập nhật sổ (nền)")).catch(() => false);
+      if (summaryDue) await updateSummary(this.session, hist, ref).catch(() => {});
+    })()
+      .then(() => this.save())
+      .catch(() => {})
+      .finally(() => (this.summaryJob = undefined));
   }
 
   /** Lưu phiên, dừng tiến trình con, nhắc cách mở lại. */
@@ -320,9 +375,11 @@ class App {
     const label = `agent ${model}`;
     const s = this.session;
     let full = prompt;
+    let agentPacket = "";
     if (this.history.length && (!s.agentSessionId || (s.agentUpto ?? 0) < this.history.length)) {
       // Agent (claude) chỉ nhớ các lượt agent của nó: đưa thêm phần hội thoại với model khác.
-      const { h } = await this.handoff(label, [...this.history, { role: "user", content: prompt }]);
+      const { h, packet } = await this.handoff(label, [...this.history, { role: "user", content: prompt }]);
+      agentPacket = packet;
       const since = s.agentSessionId ? this.history.slice(s.agentUpto ?? 0) : undefined;
       const ctx = since
         ? handoffText({ messages: since, summarized: false, recent: since.length, tokens: 0 }, 12000)
@@ -344,7 +401,7 @@ class App {
       alwaysAllow: this.agentAllow,
       signal: this.abort?.signal,
       ask: (t, i) => this.askPermission(t, i),
-      system: [STYLE_PROMPT[this.cfg.style], this.wsNotes(), skillIndex(this.exts())].filter(Boolean).join("\n\n"),
+      system: [STYLE_PROMPT[this.cfg.style], this.wsNotes(), skillIndex(this.exts()), agentPacket].filter(Boolean).join("\n\n"),
       stats: this.cfg.verbose,
       effort: this.cfg.effort,
     });
@@ -362,7 +419,14 @@ class App {
       chars: res.text.length,
     });
     if (res.sessionId) this.session.agentSessionId = res.sessionId;
-    this.history.push({ role: "user", content: prompt }, { role: "assistant", content: res.text });
+    // Ghi lại thao tác (file đã sửa, lệnh đã chạy) để model khác biết agent đã làm gì.
+    const acts = res.log.map((x) => x.title).filter((t) => /^(Edit|Write|MultiEdit|Bash)\(/.test(t));
+    for (const t of acts) {
+      const m = t.match(/^(Edit|Write|MultiEdit)\((.+)\)$/);
+      if (m) addArtifact(this.ledger(), m[2]!, "agent đã sửa");
+    }
+    const actNote = acts.length ? `\n\n_(Agent đã thực hiện: ${[...new Set(acts)].slice(0, 12).join("; ")})_` : "";
+    this.history.push({ role: "user", content: prompt }, { role: "assistant", content: res.text + actNote, model: label });
     this.session.agentUpto = this.history.length;
     this.afterTurn(label);
   }
@@ -778,16 +842,18 @@ class App {
     const label = formatRef(r);
     this.history.push({ role: "user", content: this.prepare(input) });
     try {
-      const { h, switched } = await this.handoff(label, this.history);
+      const { h, switched, packet } = await this.handoff(label, this.history);
       this.tracer.begin();
+      const system = [SYSTEM_PROMPT, STYLE_PROMPT[this.cfg.style], this.wsNotes(), switched ? HANDOFF_NOTE : "", packet].filter(Boolean).join("\n\n");
       const res = await this.runModel({ kind: "step", label: "Trả lời", final: true, header: false }, r, {
         model: r.model,
-        system: [SYSTEM_PROMPT, STYLE_PROMPT[this.cfg.style], this.wsNotes(), switched ? HANDOFF_NOTE : ""].filter(Boolean).join("\n"),
+        system,
         messages: h.messages,
         signal: this.abort?.signal,
       });
-      const final = await this.selfCheck(input, res.text, r, h.messages);
-      this.history.push({ role: "assistant", content: final });
+      // Vừa đổi model mà có ràng buộc: luôn soát lại theo từng ràng buộc (kiểm tra model mới đã hiểu đúng).
+      const final = await this.selfCheck(input, res.text, r, h.messages, switched && this.ledger().constraints.length > 0, system);
+      this.history.push({ role: "assistant", content: final, model: label });
       this.afterTurn(label);
     } catch (e) {
       this.history.pop(); // bỏ câu hỏi lỗi để lịch sử luân phiên user/assistant
@@ -799,16 +865,24 @@ class App {
    * Chat: tự soát câu trả lời bằng model nhỏ (claude:haiku). Chỉ viết lại khi người soát thấy lỗi thật.
    * auto: chỉ soát khi có code hoặc trả lời dài; on: luôn soát; off: không.
    */
-  async selfCheck(question: string, answer: string, ref: ModelRef, messages: ChatMessage[]): Promise<string> {
+  async selfCheck(question: string, answer: string, ref: ModelRef, messages: ChatMessage[], force = false, system?: string): Promise<string> {
     const mode = this.cfg.chatReview;
     if (mode === "off" || !answer.trim()) return answer;
-    if (mode === "auto" && !(/```/.test(answer) || answer.length > 1500)) return answer;
+    if (mode === "auto" && !force && !(/```/.test(answer) || answer.length > 1500)) return answer;
+    const rules = constraintList(this.session.ledger);
     const checker = this.cheapRef();
     const t0 = Date.now();
     const rev = await this.runModel({ kind: "review", label: "Tự soát câu trả lời", spin: "Đang tự soát", final: false }, checker, {
       model: checker.model,
       system: REVIEW_SYSTEM,
-      messages: [{ role: "user", content: `Yêu cầu của người dùng:\n${question}\n\nCâu trả lời cần duyệt:\n${answer.slice(0, 24000)}` }],
+      messages: [
+        {
+          role: "user",
+          content:
+            (rules ? `Ràng buộc người dùng đã đặt từ trước (kiểm TỪNG cái; vi phạm cái nào cũng là chưa đạt, ghi "Vi phạm [Cx]: …"):\n${rules}\n\n` : "") +
+            `Yêu cầu của người dùng:\n${question}\n\nCâu trả lời cần duyệt:\n${answer.slice(0, 24000)}`,
+        },
+      ],
       maxTokens: 1024,
       effort: "low", // chỉ chấm điểm: không cần suy nghĩ dài
       signal: this.abort?.signal,
@@ -822,7 +896,7 @@ class App {
     out(c.yellow(`  ⎿ Tự soát (${who}): ${reviewLine(r)}`) + c.gray(` · ${r.issues.slice(0, 3).join("; ")}\n`));
     const fixed = await this.runModel({ kind: "fix", label: "Bản đã sửa", final: true }, ref, {
       model: ref.model,
-      system: [SYSTEM_PROMPT, STYLE_PROMPT[this.cfg.style], this.wsNotes()].filter(Boolean).join("\n"),
+      system: system ?? [SYSTEM_PROMPT, STYLE_PROMPT[this.cfg.style], this.wsNotes()].filter(Boolean).join("\n"),
       messages: [
         ...messages,
         { role: "assistant", content: answer },
@@ -841,7 +915,7 @@ class App {
     const planner = this.ref(this.cfg.planner);
     const executor = this.ref(this.cfg.executor);
     const label = `orchestrator ${formatRef(planner)} → ${formatRef(executor)}`;
-    const { h, switched } = await this.handoff(label, [...this.history, { role: "user", content: task }]);
+    const { h, switched, packet } = await this.handoff(label, [...this.history, { role: "user", content: task }]);
     const ctx = handoffText({ ...h, messages: h.messages.slice(0, -1) });
     const short = (r: ModelRef) => formatRef(r).replace(/^(claude|agy):/, "");
     this.tracer.begin();
@@ -879,6 +953,9 @@ class App {
         maxSteps: this.cfg.maxSteps,
         plannerNotes: this.cfg.plannerNotes,
         context: [STYLE_PROMPT[this.cfg.style], this.wsNotes(), switched ? HANDOFF_NOTE : ""].filter(Boolean).join("\n"),
+        packet,
+        constraints: constraintList(this.session.ledger),
+        onNotes: (notes) => addAssumptions(this.ledger(), notes),
         signal: this.abort?.signal,
         onPlan: (p) => {
           planN++;
@@ -913,7 +990,7 @@ class App {
     if (last && !last.pass && last.issues.length)
       out(c.yellow(`  ⎿ Người duyệt còn lưu ý: ${last.issues.slice(0, 2).join("; ")}\n`));
     saveRun(res.answer);
-    this.history.push({ role: "user", content: task }, { role: "assistant", content: res.answer });
+    this.history.push({ role: "user", content: task }, { role: "assistant", content: res.answer, model: label });
     this.afterTurn(label);
     if (this.cfg.verbose) out(c.gray(`  ⎿ tổng ${fmtSec(this.tracer.totalMs())}\n`));
   }
@@ -1840,6 +1917,34 @@ class App {
       case "effort":
         out(this.effortCommand(arg) + "\n");
         break;
+      case "ledger":
+      case "so": {
+        const [sub2 = "", ...r2] = arg.split(/\s+/);
+        const rest2 = r2.join(" ").trim();
+        const l = this.ledger();
+        if (sub2 === "pin" && rest2) {
+          pinConstraint(l, rest2);
+          this.save();
+          out(`${c.green("●")} Đã ghim ràng buộc: ${rest2}\n`);
+        } else if (sub2 === "drop" && rest2) {
+          out(dropEntry(l, rest2) ? `${c.green("●")} Đã bỏ ${rest2}\n` : c.yellow(`Không thấy ${rest2} trong sổ.\n`));
+          this.save();
+        } else if (sub2 === "clear") {
+          this.session.ledger = emptyLedger();
+          this.save();
+          out("Đã xoá sổ nhiệm vụ của phiên này.\n");
+        } else if (sub2 === "update") {
+          await this.withAbort(async () => {
+            const sp = new Spinner("Đang cập nhật sổ nhiệm vụ", formatRef(this.cheapRef())).start();
+            scanConstraints(l, this.history);
+            await updateLedger(l, this.history, this.cheapRef(), this.auxUsage("Cập nhật sổ"));
+            sp.clear();
+            this.save();
+            renderMarkdown(ledgerMarkdown(l), "  ");
+          });
+        } else renderMarkdown(ledgerMarkdown(l) + "\n\n_/ledger pin <câu> · /ledger drop <C2|chữ> · /ledger update · /ledger clear_", "  ");
+        break;
+      }
       case "init":
         await this.withAbort(() => this.initProject(), true);
         break;
