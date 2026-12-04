@@ -179,6 +179,18 @@ Trong REPL: `/skills` (menu: dùng, xem, xoá, cài, tạo), `/plugin` (menu), g
 
 Hooks, agents và MCP của plugin chưa được hỗ trợ (danh sách plugin ghi rõ phần nào bị bỏ qua).
 
+## Nơi lưu dữ liệu
+
+Tất cả nằm trong `~/.ai-centralize` (đổi bằng `AIC_HOME`), không bị xoá khi cập nhật hay gỡ (trừ `aic uninstall --purge`):
+
+| File / thư mục | Nội dung |
+|---|---|
+| `config.json` | model, chế độ, preset orchestrator, `/style`, plugin bật/tắt, marketplace, `claudeCompat` |
+| `workspaces.json` | danh sách workspace (thư mục, ghi chú, model riêng), workspace đang dùng |
+| `sessions/*.json` | các phiên chat (kèm tóm tắt chạy) |
+| `skills/`, `commands/`, `plugins/` | skill, lệnh tuỳ chỉnh, plugin đã cài |
+| `app/` | mã nguồn do trình cài đặt quản lý (Windows: `%LOCALAPPDATA%\ai-centralize\app`) |
+
 ## Chọn model
 
 Bộ chọn gộp hai nguồn:
