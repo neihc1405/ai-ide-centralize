@@ -26,7 +26,7 @@ export interface LineInputOptions {
 }
 
 /** Kết quả đọc dòng: chữ, hoặc tín hiệu Ctrl+C / Ctrl+D / Ctrl+O. */
-export type LineResult = string | { signal: "interrupt" | "eof" | "expand"; line?: string };
+export type LineResult = string | { signal: "interrupt" | "eof" | "expand" | "rewind"; line?: string };
 
 const MAX_SHOWN = 8;
 
@@ -108,7 +108,8 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
   };
 
   let saved = "";
-  let signal: "interrupt" | "eof" | "expand" | null = null;
+  let signal: "interrupt" | "eof" | "expand" | "rewind" | null = null;
+  let lastEsc = 0;
   const onKey = (_str: string | undefined, key: { name?: string; ctrl?: boolean; shift?: boolean } = {}) => {
     if (closed) return;
     if (key.name === "return" || key.name === "enter") return;
@@ -124,6 +125,16 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
       tabBase = null;
       tabIdx = -1;
       return render();
+    }
+    if (key.name === "escape" && !histMode && !(rl.line ?? "")) {
+      // Esc Esc ở ô trống: quay lại câu trước (/rewind)
+      if (Date.now() - lastEsc < 800) {
+        signal = "rewind";
+        rl.close();
+        return;
+      }
+      lastEsc = Date.now();
+      return;
     }
     if (key.name === "escape" && histMode) {
       histMode = false;

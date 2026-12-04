@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 export type Mode = "chat" | "orchestrator" | "agent";
 /** Quyền của chế độ agent: ask = chỉ tự đọc file; edit = tự sửa file, chạy lệnh vẫn hỏi. */
-export type AgentPerm = "ask" | "edit";
+export type AgentPerm = "ask" | "edit" | "plan";
 
 
 /** Một cấu hình orchestrator đặt tên được: ai lập kế hoạch, ai thực thi. */
@@ -48,8 +48,8 @@ export interface Config {
   verbose: boolean;
   /** Quyền chế độ agent. */
   agentPerm: AgentPerm;
-  /** Độ dài câu trả lời: ngan (mặc định) · vua · chi-tiet. */
-  style: Style;
+  /** Độ dài câu trả lời: ngan (mặc định) · vua · chi-tiet, hoặc tên output style tuỳ chỉnh. */
+  style: string;
   /** Plugin đã cài: bật/tắt. Plugin của Claude Code có khoá "claude:<tên@marketplace>". */
   plugins: Record<string, { enabled: boolean }>;
   /** Marketplace plugin đã thêm: tên → nguồn (owner/repo, URL, đường dẫn). */
@@ -62,6 +62,17 @@ export interface Config {
   reviewRounds: number;
   /** Chat: tự soát câu trả lời bằng model nhỏ (auto = chỉ khi có code hoặc trả lời dài). */
   chatReview: "auto" | "on" | "off";
+  /** Luật quyền agent kiểu Claude Code: Bash(npm test:*), Edit(src/**)… deny thắng allow. */
+  permissions?: import("./permrules.js").PermRules;
+  /** Hook kiểu Claude Code: UserPromptSubmit, Stop, SessionStart. */
+  hooks?: import("./hooks.js").HookConfig;
+  /** Báo (chuông + thông báo hệ thống) khi lượt chạy lâu hơn notifyAfter giây. */
+  notify: boolean;
+  notifyAfter: number;
+  /** Lệnh shell in thêm một dòng trạng thái (nhận JSON qua stdin, như statusLine của Claude Code). */
+  statusLine?: string;
+  /** Model dự phòng khi model đang dùng hết hạn mức/quá tải: "auto" (model của nền tảng kia), "off", hoặc provider:model. */
+  fallback: string;
 }
 
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -92,6 +103,9 @@ export const DEFAULT_CONFIG: Config = {
   claudeCompat: true,
   reviewRounds: 2,
   chatReview: "auto",
+  notify: true,
+  notifyAfter: 30,
+  fallback: "auto",
 };
 
 export const CONFIG_DIR = process.env.AIC_HOME ?? join(homedir(), ".ai-centralize");

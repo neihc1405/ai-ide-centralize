@@ -16,11 +16,15 @@ import { c, cols, fit, fmtNum, fmtSec, isTTY, out, stripAnsi } from "./ui.js";
  *  - "edit": tự sửa file; chạy lệnh vẫn hỏi.
  */
 import type { AgentPerm } from "./config.js";
+import { checkRules, type PermRules } from "./permrules.js";
 
-export const AGENT_TOOLS = ["Read", "Grep", "Glob", "Edit", "Write", "Bash"];
+export const AGENT_TOOLS = ["Read", "Grep", "Glob", "Edit", "Write", "Bash", "TaskCreate", "TaskUpdate", "TaskList", "TodoWrite"];
+/** Tool danh sách việc: không cần hỏi, hiện thành checklist thay vì dòng tool. */
+const TASK_TOOLS = new Set(["TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "ExitPlanMode"]);
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
-export type Decision = "once" | "always" | "deny";
+export type Decision = "once" | "always" | "rule" | "deny";
+export type PlanDecision = "edit" | "ask" | "no";
 
 export interface AgentTurnOptions {
   model: string;
@@ -39,6 +43,14 @@ export interface AgentTurnOptions {
   stats?: boolean;
   /** Hỏi người dùng có cho phép không (hiện hộp chọn). */
   ask: (tool: string, input: any) => Promise<Decision>;
+  /** Luật allow/deny (đối tượng dùng chung: thêm luật giữa lượt có hiệu lực ngay). */
+  rules?: PermRules;
+  /** Ngay trước khi agent sửa/ghi file (để sao lưu cho /rewind). */
+  onBeforeEdit?: (path: string) => void;
+  /** Chế độ plan: duyệt kế hoạch (ExitPlanMode). */
+  approvePlan?: (plan: string) => Promise<PlanDecision>;
+  /** Thư mục thêm ngoài thư mục làm việc (--add-dir). */
+  addDirs?: string[];
 }
 
 export interface AgentTurnResult {
@@ -50,6 +62,24 @@ export interface AgentTurnResult {
   tools: number;
   /** Từng thao tác (tiêu đề + kết quả đầy đủ) để xem bằng Ctrl+O. */
   log: { title: string; meta?: string; body: string }[];
+  /** Quyền sau lượt (đổi khi duyệt kế hoạch ở chế độ plan). */
+  perm: AgentPerm;
+}
+
+/** Danh sách việc (TodoWrite) kiểu Claude Code. */
+export function renderTodos(todos: any[]): string {
+  if (!Array.isArray(todos)) return "";
+  todos = todos.filter((t) => t?.status !== "deleted");
+  if (!todos.length) return "";
+  return todos
+    .map((t, i) => {
+      const txt = String(t?.content ?? "");
+      const pre = i === 0 ? "  ⎿ " : "    ";
+      if (t?.status === "completed") return c.gray(pre + "☒ " + c.strike(txt));
+      if (t?.status === "in_progress") return pre + c.bold("◼ " + String(t?.activeForm || txt));
+      return pre + "☐ " + txt;
+    })
+    .join("\n");
 }
 
 /** Tool chỉ đọc/chạy lệnh: gộp thành một dòng "Đọc 3 file · chạy 2 lệnh · 1 lỗi" như Claude Code. */
@@ -140,7 +170,7 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
     "--include-partial-messages",
     "--model", o.model,
     "--permission-prompt-tool", "stdio",
-    "--tools", AGENT_TOOLS.join(","),
+    "--tools", [...AGENT_TOOLS, ...(o.perm === "plan" ? ["ExitPlanMode"] : [])].join(","),
     "--append-system-prompt",
     "Trả lời người dùng bằng tiếng Việt, ngắn gọn. Thư mục làm việc là thư mục dự án của người dùng. " +
       "Sau khi sửa code, tự kiểm tra bằng cách chạy build/test/lint sẵn có của dự án (nếu có) trước khi kết thúc; lỗi thì sửa tiếp. Cuối cùng nói rõ đã kiểm tra bằng lệnh gì và kết quả." + (o.system ? "\n\n" + o.system : ""),
@@ -148,6 +178,9 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
   if (!process.env.AIC_CLAUDE_FULL) args.push("--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands");
   if (o.resume) args.push("--resume", o.resume);
   if (o.effort) args.push("--effort", o.effort);
+  if (o.perm === "plan") args.push("--permission-mode", "plan");
+  for (const d of o.addDirs ?? []) args.push("--add-dir", d);
+  let perm: AgentPerm = o.perm;
 
   const child = track(spawn(bin, args, { cwd: o.cwd, env: subscriptionOnlyEnv(), stdio: ["pipe", "pipe", "pipe"] }));
   const send = (obj: unknown) => {
@@ -166,7 +199,23 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
   let apiMs: number | undefined;
   let errorMsg: string | undefined;
   let stderr = "";
-  const pendingTools = new Map<string, { name: string; title: string }>();
+  const pendingTools = new Map<string, { name: string; title: string; input?: any }>();
+  /** Danh sách việc của lượt (TaskCreate/TaskUpdate hoặc TodoWrite). */
+  const tasks: { id: string; content: string; activeForm?: string; status: string }[] = [];
+  let pendingCreate = false;
+  /** Vừa tạo xong loạt việc: hiện danh sách một lần trước thao tác/chữ tiếp theo. */
+  const flushCreated = () => {
+    if (!pendingCreate) return;
+    pendingCreate = false;
+    stopSpin();
+    showTodos(tasks);
+  };
+  const showTodos = (list: any[]) => {
+    const body = renderTodos(list);
+    if (body) out(`${c.green("●")} ${c.bold("Danh sách việc")}\n${body}\n`);
+  };
+  /** Claude ở chế độ plan ghi kế hoạch vào ~/.claude/plans: không hiện như một thao tác. */
+  const isPlanFile = (b: any) => (b.name === "Write" || b.name === "Edit") && /\/\.claude\/plans\//.test(String(b.input?.file_path ?? ""));
   const log: AgentTurnResult["log"] = [];
   /** Dòng gộp đang hiện (null khi đã có chữ khác in sau nó). */
   let group: { counts: Record<string, number>; failed: number; last: string; rows: number; ids: Set<string> } | null = null;
@@ -194,6 +243,7 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
     }
   };
   const pushText = (d: string) => {
+    flushCreated();
     if (!md) {
       stopSpin();
       group = null;
@@ -203,11 +253,41 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
     msgText += d;
   };
 
+  const allow = (id: string, input: any) =>
+    send({ type: "control_response", response: { subtype: "success", request_id: id, response: { behavior: "allow", updatedInput: input } } });
+  const deny = (id: string, message: string) =>
+    send({ type: "control_response", response: { subtype: "success", request_id: id, response: { behavior: "deny", message } } });
+
   const handlePermission = async (id: string, req: any) => {
     const tool: string = req.tool_name;
     const input = req.input ?? {};
+    if (TASK_TOOLS.has(tool) && tool !== "ExitPlanMode") return allow(id, input);
+    if (tool === "ExitPlanMode") {
+      stopSpin();
+      endText();
+      group = null;
+      const v = o.approvePlan ? await o.approvePlan(String(input.plan ?? "")) : "ask";
+      if (v === "no") deny(id, "Người dùng chưa duyệt kế hoạch. Giữ chế độ lập kế hoạch: hỏi người dùng muốn sửa gì rồi trình lại.");
+      else {
+        perm = v;
+        allow(id, input);
+        // "default" (không phải acceptEdits) để claude vẫn hỏi aic trước mỗi lần sửa: aic tự cho phép theo quyền và sao lưu file cho /rewind
+        send({ type: "control_request", request_id: "mode-" + id, request: { subtype: "set_permission_mode", mode: "default" } });
+      }
+      spin();
+      return;
+    }
+    const rule = checkRules(o.rules, tool, input, o.cwd);
+    if (rule === "deny") {
+      stopSpin();
+      endText();
+      group = null;
+      deny(id, "Bị luật deny của aic chặn (người dùng xem/sửa bằng /permissions trong aic). Đừng thử cách khác để làm đúng việc đó; báo người dùng.");
+      spin();
+      return;
+    }
     let decision: Decision;
-    if (o.alwaysAllow.has(tool) || (o.perm === "edit" && EDIT_TOOLS.has(tool))) decision = "once";
+    if (rule === "allow" || o.alwaysAllow.has(tool) || (perm === "edit" && EDIT_TOOLS.has(tool))) decision = "once";
     else {
       stopSpin();
       endText();
@@ -215,13 +295,13 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
       decision = await o.ask(tool, input);
     }
     if (decision === "always") o.alwaysAllow.add(tool);
-    if (decision === "deny") {
-      send({
-        type: "control_response",
-        response: { subtype: "success", request_id: id, response: { behavior: "deny", message: "Người dùng không cho phép thao tác này. Hãy dừng lại và hỏi người dùng muốn làm thế nào." } },
-      });
-    } else {
-      send({ type: "control_response", response: { subtype: "success", request_id: id, response: { behavior: "allow", updatedInput: input } } });
+    if (decision === "deny") deny(id, "Người dùng không cho phép thao tác này. Hãy dừng lại và hỏi người dùng muốn làm thế nào.");
+    else {
+      if (EDIT_TOOLS.has(tool)) {
+        const p = input.file_path ?? input.notebook_path;
+        if (typeof p === "string" && !/\/\.claude\/plans\//.test(p)) o.onBeforeEdit?.(p.startsWith("/") ? p : o.cwd + "/" + p);
+      }
+      allow(id, input);
     }
     spin();
   };
@@ -257,7 +337,24 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
       case "assistant": {
         for (const b of ev.message?.content ?? []) {
           if (b.type === "text" && !streamedThisMsg) pushText(b.text);
-          if (b.type === "tool_use") {
+          if (b.type === "tool_use" && (TASK_TOOLS.has(b.name) || isPlanFile(b))) {
+            endText();
+            stopSpin();
+            group = null;
+            if (b.name !== "TaskCreate") flushCreated();
+            pendingTools.set(b.id, { name: isPlanFile(b) ? "PlanFile" : b.name, title: b.name, input: b.input });
+            if (b.name === "TodoWrite") showTodos(b.input?.todos);
+            else if (b.name === "TaskUpdate") {
+              const t = tasks.find((x) => x.id === String(b.input?.taskId ?? ""));
+              if (t && b.input?.status) {
+                t.status = String(b.input.status);
+                if (b.input?.subject) t.content = String(b.input.subject);
+                showTodos(tasks);
+              }
+            }
+            spin();
+          } else if (b.type === "tool_use") {
+            flushCreated();
             endText();
             stopSpin();
             tools++;
@@ -288,6 +385,16 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
             if (b.type !== "tool_result") continue;
             stopSpin();
             const t = pendingTools.get(b.tool_use_id);
+            if (t && (TASK_TOOLS.has(t.name) || t.name === "PlanFile")) {
+              if (t.name === "TaskCreate" && !b.is_error) {
+                const m = plainText(b.content).match(/#?(\d+)/);
+                tasks.push({ id: m?.[1] ?? String(tasks.length + 1), content: String(t.input?.subject ?? ""), activeForm: t.input?.activeForm, status: "pending" });
+                pendingCreate = true;
+              }
+              pendingTools.delete(b.tool_use_id);
+              spin();
+              continue;
+            }
             const body = plainText(b.content).trim();
             log.push({
               title: stripAnsi(t?.title ?? "Tool"),
@@ -352,6 +459,7 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
   });
   o.signal?.removeEventListener("abort", onAbort);
   if (buf.trim()) handle(buf);
+  flushCreated();
   endText();
   stopSpin();
   if (o.signal?.aborted) throw new Error("aborted");
@@ -364,5 +472,5 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
         `  ⎿ ${o.model} · ${fmtSec(wallMs)} · ${tools} thao tác · in ${fmtNum(usage.inputTokens)} · out ${fmtNum(usage.outputTokens)}\n`,
       ),
     );
-  return { text: finalText, sessionId, usage, apiMs, wallMs, tools, log };
+  return { text: finalText, sessionId, usage, apiMs, wallMs, tools, log, perm };
 }

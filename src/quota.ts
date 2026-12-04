@@ -173,3 +173,13 @@ function ago(ms: number): string {
   const s = Math.round((Date.now() - ms) / 1000);
   return s < 60 ? "vừa xong" : s < 3600 ? `${Math.round(s / 60)} phút trước` : `${Math.round(s / 3600)} giờ trước`;
 }
+
+/** Phần hạn mức còn lại của nhóm chứa model (min 5h/tuần), undefined nếu chưa rõ hoặc số liệu cũ/đã hồi. */
+export function quotaLeft(spec: string): number | undefined {
+  const q = store[quotaKey(spec)];
+  if (!q || Date.now() - q.at > 6 * 3_600_000) return undefined;
+  const vals = [q.five, q.week]
+    .filter((w): w is QuotaWindow => Boolean(w && !w.disabled && !(w.resetsAt && w.resetsAt < Date.now())))
+    .map((w) => w.left);
+  return vals.length ? Math.min(...vals) : undefined;
+}

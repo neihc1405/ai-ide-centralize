@@ -32,7 +32,11 @@ import { Registry, formatRef, type ModelRef } from "./providers/registry.js";
 import type { ChatMessage, ChatRequest, ChatResult, Usage } from "./providers/types.js";
 import { pick } from "./picker.js";
 import { c, cols, fit, fmtNum, fmtSec, out, promptBar, turnFooter } from "./ui.js";
-import { quotaLine, quotaReport, refreshAgy } from "./quota.js";
+import { quotaLeft, quotaLine, quotaReport, refreshAgy } from "./quota.js";
+import { Checkpoints } from "./checkpoint.js";
+import { customStyles, newStyle, stylePrompt } from "./styles.js";
+import { suggestRule } from "./permrules.js";
+import { notify, runCommand, runHooks } from "./hooks.js";
 import { loadMemory } from "./memory.js";
 import {
   addArtifact, addAssumptions, constraintList, dropEntry, emptyLedger, isEmptyLedger, latestCode, ledgerMarkdown,
@@ -42,7 +46,7 @@ import { CONFIG_DIR, EFFORTS, type Effort } from "./config.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { UsageTracker } from "./usage.js";
-import { runAgentTurn, toolPreview, toolTitle, type Decision } from "./agent.js";
+import { runAgentTurn, toolPreview, toolTitle, type Decision, type PlanDecision } from "./agent.js";
 import { runInstaller, updateNotice } from "./update.js";
 import {
   buildInvocation, fetchSource, findSkillDirs, installPlugin, installSkillDirs, knownMarketplaces, listInvocables,
@@ -56,13 +60,13 @@ const SYSTEM_PROMPT = "Bạn là trợ lý lập trình trong terminal. Trả l�
 /** Danh sách lệnh: dùng cho /help và gợi ý khi gõ. */
 const COMMANDS: { name: string; args?: string; desc: string }[] = [
   { name: "/help", desc: "Xem trợ giúp" },
-  { name: "/model", args: "[provider:model]", desc: "Chọn model chat" },
+  { name: "/model", args: "[provider:model] [effort]", desc: "Chọn model chat (kèm mức effort tuỳ chọn)" },
   { name: "/orchestrator", desc: "Chọn hoặc tạo cấu hình orchestrator (preset)" },
   { name: "/orch", args: "<nhiệm vụ>", desc: "Chạy 1 nhiệm vụ bằng orchestrator" },
   { name: "/planner", args: "[provider:model]", desc: "Chọn model lập kế hoạch (mạnh)" },
   { name: "/executor", args: "[provider:model]", desc: "Chọn model thực thi (rẻ hơn)" },
   { name: "/mode", args: "[chat|orch|agent]", desc: "Chat thường, orchestrator hay agent" },
-  { name: "/permissions", args: "[ask|edit]", desc: "Quyền agent: chỉ đọc (hỏi khi sửa) hay tự sửa file" },
+  { name: "/permissions", args: "[ask|edit|plan|allow|deny|remove] …", desc: "Quyền agent (hỏi/tự sửa/lập kế hoạch) và luật allow/deny kiểu Claude Code" },
   { name: "/review", args: "on|off|auto", desc: "Duyệt kết quả: orchestrator duyệt + sửa vòng lặp; chat tự soát (auto: khi có code/dài)" },
   { name: "/rounds", args: "<0-5>", desc: "Số lần sửa tối đa khi người duyệt chấm chưa đạt (mặc định 2)" },
   { name: "/steps", args: "<số>", desc: "Số bước tối đa planner được chia" },
@@ -71,6 +75,13 @@ const COMMANDS: { name: string; args?: string; desc: string }[] = [
   { name: "/status", desc: "Xem cấu hình hiện tại" },
   { name: "/usage", desc: "% hạn mức gói còn lại (5 giờ, tuần) + token đã dùng" },
   { name: "/effort", args: "[low|medium|high|xhigh|max|auto]", desc: "Mức suy nghĩ của model (--effort)" },
+  { name: "/rewind", desc: "Quay lại trước một câu hỏi: cắt hội thoại và/hoặc trả file agent đã sửa (Esc Esc)" },
+  { name: "/btw", args: "<câu hỏi>", desc: "Hỏi nhanh bên lề: dùng ngữ cảnh hiện tại nhưng không lưu vào hội thoại" },
+  { name: "/add-dir", args: "<thư mục>", desc: "Cho agent đọc/sửa thêm thư mục ngoài thư mục làm việc" },
+  { name: "/fallback", args: "[auto|off|provider:model]", desc: "Model dự phòng khi hết hạn mức/quá tải (auto: nền tảng kia)" },
+  { name: "/notify", args: "[on|off|<giây>]", desc: "Báo chuông + thông báo hệ thống khi lượt chạy lâu xong" },
+  { name: "/statusline", args: "[lệnh|off]", desc: "Thêm một dòng trạng thái do lệnh shell của bạn in ra (như Claude Code)" },
+  { name: "/hooks", desc: "Xem hook đang cấu hình (UserPromptSubmit, Stop, SessionStart)" },
   { name: "/ledger", args: "[pin|drop|update|clear]", desc: "Sổ nhiệm vụ: ràng buộc nguyên văn, quyết định, file… mọi model đều nhận khi bàn giao" },
   { name: "/init", desc: "Phân tích dự án, tạo AIC.md (ghi nhớ dự án luôn gửi kèm)" },
   { name: "/export", args: "[file.md]", desc: "Xuất hội thoại ra file markdown" },
@@ -80,7 +91,7 @@ const COMMANDS: { name: string; args?: string; desc: string }[] = [
   { name: "/verbose", args: "on|off", desc: "Hiện thêm: thời gian/token mỗi lượt, kết quả từng bước" },
   { name: "/skills", args: "[add|new|remove|show] …", desc: "Xem, gọi, cài (GitHub/đường dẫn), tạo skill" },
   { name: "/plugin", args: "[install|marketplace|enable|disable|update|remove] …", desc: "Cài và quản lý plugin, marketplace" },
-  { name: "/style", args: "[ngan|vua|chi-tiet]", desc: "Độ dài câu trả lời (mặc định: ngắn)" },
+  { name: "/style", args: "[ngan|vua|chi-tiet|<style>|new <tên>]", desc: "Độ dài/phong cách trả lời; output style tuỳ chỉnh dạng Claude Code" },
   { name: "/workspace", args: "[new|switch|list|rename|delete|dir|notes|set] …", desc: "Workspace chat riêng (alias /ws)" },
   { name: "/ws", args: "[tên]", desc: "Đổi workspace nhanh" },
   { name: "/expand", desc: "Xem chi tiết từng bước của lượt orchestrator vừa rồi (Ctrl+O)" },
@@ -101,7 +112,8 @@ Phím tắt: Esc hoặc Ctrl+C khi đang trả lời = dừng · Ctrl+C khi đan
   Thoát: exit · quit · :q · /exit · Ctrl+D (phiên được lưu, mở lại bằng aic -c)
   Ctrl+O = mở chi tiết lượt vừa chạy (các bước orchestrator, kết quả từng tool của agent)
   Ctrl+R = tìm trong lịch sử câu đã gõ (lưu giữa các lần mở) · gõ trong lúc model đang trả lời = xếp hàng, Enter để gửi tiếp
-  Shift+Tab = đổi chế độ: chat → orchestrator → agent (hỏi khi sửa) → agent (tự sửa file) · ↑/↓ = lịch sử · \ rồi Enter = xuống dòng
+  Shift+Tab = đổi chế độ: chat → orchestrator → agent (hỏi khi sửa) → agent (tự sửa file) → agent (lập kế hoạch) · ↑/↓ = lịch sử · \ rồi Enter = xuống dòng
+  Esc Esc (ô trống) = quay lại câu trước để sửa (/rewind), có thể trả cả file agent đã sửa
   @đường/dẫn = đính kèm file · !lệnh = chạy lệnh shell, kết quả đưa vào ngữ cảnh
 Skill/plugin: /tên-skill [yêu cầu] để gọi · /skills add owner/repo · /plugin install owner/repo
   Dùng chung định dạng với Claude Code (SKILL.md, commands/*.md, .claude-plugin/); skill trong ~/.claude cũng dùng được.
@@ -127,6 +139,40 @@ class App {
   private summaryJob?: Promise<void>;
   /** Kết quả lệnh ! chờ gửi kèm câu hỏi tiếp theo. */
   pending: string[] = [];
+  /** Ngữ cảnh do hook (UserPromptSubmit, SessionStart) in ra, gửi kèm câu hỏi tiếp theo. */
+  hookContext: string[] = [];
+  sessionStarted = false;
+  /** Thư mục thêm cho agent (/add-dir). */
+  addDirs: string[] = [];
+  /** Câu hỏi đang chạy (để thông báo khi xong). */
+  lastPrompt = "";
+  private cpStore?: Checkpoints;
+  /** Điểm khôi phục của phiên hiện tại. */
+  cps(): Checkpoints {
+    if (!this.cpStore || this.cpStore.sid !== this.session.id) this.cpStore = new Checkpoints(this.session.id);
+    return this.cpStore;
+  }
+  /** Dòng trạng thái tuỳ chỉnh (statusLine) gần nhất. */
+  customStatus = "";
+  private statusAt = 0;
+  refreshStatusLine(force = false): void {
+    const cmd = this.cfg.statusLine;
+    if (!cmd || (!force && Date.now() - this.statusAt < 5000)) return;
+    this.statusAt = Date.now();
+    const input = JSON.stringify({
+      hook_event_name: "Status",
+      session_id: this.session.id,
+      cwd: process.cwd(),
+      model: { id: this.modelsInUse()[0], display_name: this.modelsInUse().join(" → ") },
+      workspace: { current_dir: process.cwd(), project_dir: process.cwd(), name: this.ws.name },
+      mode: this.cfg.mode,
+      version: VERSION,
+      context_tokens: this.contextTokens(),
+    });
+    void runCommand(cmd, input, 2000).then((r) => {
+      this.customStatus = r.stdout.split("\n").find((l) => l.trim())?.replace(/\x1b\[[0-9;]*[^m0-9;]/g, "") ?? "";
+    });
+  }
 
   /** Gộp câu hỏi với file @ và kết quả lệnh !; in dòng báo file đã đính kèm. */
   prepare(input: string): string {
@@ -137,6 +183,10 @@ class App {
     if (this.pending.length) {
       full = `Kết quả lệnh tôi vừa chạy:\n${this.pending.join("\n\n")}\n\n${text}`;
       this.pending = [];
+    }
+    if (this.hookContext.length) {
+      full = `${full}\n\n<hook-context>\n${this.hookContext.join("\n")}\n</hook-context>`;
+      this.hookContext = [];
     }
     return full;
   }
@@ -308,20 +358,25 @@ class App {
           ? c.yellow(`⏵⏵ orchestrator${this.cfg.preset ? " " + this.cfg.preset : ""} · ${this.cfg.planner} → ${this.cfg.executor}`)
           : this.cfg.agentPerm === "edit"
             ? c.magenta(`⏵⏵⏵ agent · tự sửa file · ${this.agentModel()}`)
-            : c.cyan(`⏵⏵⏵ agent · hỏi trước khi sửa · ${this.agentModel()}`);
+            : this.cfg.agentPerm === "plan"
+              ? c.blue(`⏸ agent · lập kế hoạch (chỉ đọc) · ${this.agentModel()}`)
+              : c.cyan(`⏵⏵⏵ agent · hỏi trước khi sửa · ${this.agentModel()}`);
     const effort = this.cfg.effort ? c.gray(` · effort ${this.cfg.effort}`) : "";
     const ctx = this.history.length ? ` · ~${fmtNum(this.contextTokens())} token` : "";
+    this.refreshStatusLine();
     return `  ${mode}${effort} ${c.gray("(shift+tab đổi)")}\n` +
-      `  ${c.gray("▣ " + this.ws.name + ctx + " ·")} ${quotaLine(this.modelsInUse())}`;
+      `  ${c.gray("▣ " + this.ws.name + ctx + " ·")} ${quotaLine(this.modelsInUse())}` +
+      (this.customStatus ? `\n  ${this.customStatus}` : "");
   }
 
-  /** Shift+Tab: chat → orchestrator → agent (hỏi) → agent (tự sửa file) → chat. */
+  /** Shift+Tab: chat → orchestrator → agent (hỏi) → agent (tự sửa file) → agent (lập kế hoạch) → chat. */
   cycleMode(): void {
     if (this.cfg.mode === "chat") this.cfg.mode = "orchestrator";
     else if (this.cfg.mode === "orchestrator") {
       this.cfg.mode = "agent";
       this.cfg.agentPerm = "ask";
     } else if (this.cfg.agentPerm === "ask") this.cfg.agentPerm = "edit";
+    else if (this.cfg.agentPerm === "edit") this.cfg.agentPerm = "plan";
     else {
       this.cfg.mode = "chat";
       this.cfg.agentPerm = "ask";
@@ -355,15 +410,48 @@ class App {
         [
           { label: "Có", value: "once", hint: "chỉ lần này" },
           { label: `Có, không hỏi lại ${tool} trong phiên này`, value: "always", hint: "" },
+          { label: `Có, luôn cho phép ${suggestRule(tool, input)}`, value: "rule", hint: "lưu vào luật allow" },
           { label: "Không, bảo Claude làm cách khác", value: "deny", hint: "Esc" },
         ],
         "once",
         { allowCustom: false },
       );
+      if (v === "rule") {
+        const r = suggestRule(tool, input);
+        const p = (this.cfg.permissions ??= { allow: [], deny: [] });
+        if (!p.allow.includes(r)) p.allow.push(r);
+        this.saveCfg();
+        out(c.gray(`  ⎿ Đã lưu luật allow ${r} · /permissions để xem/xoá\n`));
+      }
       return (v as Decision | undefined) ?? "deny";
     } finally {
       this.keysPaused = false;
       // pick() trả terminal về chế độ cũ; bật lại raw để Esc vẫn dừng được
+      stdin.setRawMode(true);
+      stdin.resume();
+    }
+  }
+
+  /** Chế độ plan: hiện kế hoạch, hỏi duyệt (giống Claude Code). */
+  async approvePlan(plan: string): Promise<PlanDecision> {
+    out(`${c.blue("●")} ${c.bold("Kế hoạch đề xuất")}\n`);
+    renderMarkdown(plan || "(trống)", "  ");
+    if (!stdin.isTTY) return "no";
+    this.keysPaused = true;
+    try {
+      const v = await pick(
+        "Làm theo kế hoạch này?",
+        [
+          { label: "Có, tự sửa file", value: "edit", hint: "chạy lệnh vẫn hỏi" },
+          { label: "Có, hỏi trước mỗi lần sửa", value: "ask", hint: "" },
+          { label: "Không, lập kế hoạch tiếp", value: "no", hint: "Esc · gõ góp ý ở câu sau" },
+        ],
+        "edit",
+        { allowCustom: false },
+      );
+      return (v as PlanDecision | undefined) ?? "no";
+    } finally {
+      this.keysPaused = false;
       stdin.setRawMode(true);
       stdin.resume();
     }
@@ -401,10 +489,19 @@ class App {
       alwaysAllow: this.agentAllow,
       signal: this.abort?.signal,
       ask: (t, i) => this.askPermission(t, i),
-      system: [STYLE_PROMPT[this.cfg.style], this.wsNotes(), skillIndex(this.exts()), agentPacket].filter(Boolean).join("\n\n"),
+      system: [stylePrompt(this.cfg.style), this.wsNotes(), skillIndex(this.exts()), agentPacket].filter(Boolean).join("\n\n"),
       stats: this.cfg.verbose,
       effort: this.cfg.effort,
+      rules: this.cfg.permissions,
+      onBeforeEdit: (p) => this.cps().backup(p),
+      approvePlan: (p) => this.approvePlan(p),
+      addDirs: this.addDirs,
     });
+    if (res.perm !== this.cfg.agentPerm) {
+      this.cfg.agentPerm = res.perm;
+      this.saveCfg();
+      out(c.gray(`  ⎿ Agent → ${res.perm === "edit" ? "tự sửa file" : "hỏi trước khi sửa"} (đã duyệt kế hoạch)\n`));
+    }
     if (res.log.length)
       this.lastRun = { title: `Agent · ${prompt.replace(/\s+/g, " ").slice(0, 60)}`, sections: [...res.log, { title: "Câu trả lời", body: res.text }] };
     this.usage.add(model, res.usage);
@@ -533,7 +630,7 @@ class App {
    * spinner + thời gian khi chờ; lượt "final" (hoặc khi /verbose on) hiện chữ theo luồng có định dạng markdown.
    */
   async runModel(phase: Phase, ref: ModelRef, req: ChatRequest): Promise<ChatResult> {
-    const model = formatRef(ref);
+    let model = formatRef(ref);
     // Câu trả lời cuối của orchestrator: thu gọn khối tiến trình trước khi hiện chữ.
     if (this.block && phase.final) this.collapseBlock();
     const block = this.block;
@@ -564,7 +661,24 @@ class App {
     const onStatus = (st: string) => (block ? block.set(key, { meta: `${model} · ${st}` }) : sp?.set(st));
     let res: ChatResult;
     try {
-      res = await ref.provider.chat({ ...req, effort: req.effort ?? this.cfg.effort, onText, onStatus });
+      // Hết hạn mức (số liệu từ CLI): chuyển ngay sang model dự phòng thay vì chờ lỗi.
+      const fb = this.fallbackFor(model);
+      const left = quotaLeft(model);
+      if (fb && left !== undefined && left <= 0.01) {
+        out(c.yellow(`  ↪ ${model} đã hết hạn mức · dùng ${formatRef(fb)}\n`));
+        ref = fb;
+        req = { ...req, model: fb.model };
+      }
+      try {
+        res = await ref.provider.chat({ ...req, effort: req.effort ?? this.cfg.effort, onText, onStatus });
+      } catch (e) {
+        const fb2 = this.fallbackFor(formatRef(ref));
+        if (!fb2 || this.abort?.signal.aborted || chars > 0 || !LIMIT_RE.test((e as Error).message)) throw e;
+        sp?.set(`chuyển sang ${formatRef(fb2)}`);
+        out(c.yellow(`\r\x1b[K  ↪ ${formatRef(ref)}: ${(e as Error).message.replace(/^[\s\S]*?thoát với mã \d+:\s*/, "").slice(0, 100)} · thử lại bằng ${formatRef(fb2)}\n`));
+        ref = fb2;
+        res = await ref.provider.chat({ ...req, model: fb2.model, effort: req.effort ?? this.cfg.effort, onText, onStatus });
+      }
     } catch (e) {
       md?.end();
       if (block) block.set(key, { state: "fail" });
@@ -572,6 +686,7 @@ class App {
       throw e;
     }
     const wall = Date.now() - t0;
+    model = formatRef(ref);
     this.usage.add(model, res.usage);
     this.tracer.add({
       phase: phase.label.length > 40 ? phase.label.slice(0, 39) + "…" : phase.label,
@@ -603,6 +718,23 @@ class App {
     } else if (phase.kind === "review") sp?.clear();
     else sp?.succeed(phase.label, this.cfg.verbose ? `${model} · ${fmtSec(wall)} · ${tokens}` : `${model} · ${fmtSec(wall)}`);
     return res;
+  }
+
+  /** Model dự phòng cho model đang lỗi/hết hạn mức (khác nền tảng), hoặc undefined. */
+  fallbackFor(model: string): ModelRef | undefined {
+    const f = this.cfg.fallback ?? "auto";
+    if (f === "off") return undefined;
+    const prov = model.split(":")[0];
+    const cands = f === "auto" ? [this.cfg.executor, this.cfg.planner, this.cfg.model, prov === "claude" ? "agy:gemini-pro-orchestrator" : "claude:sonnet"] : [f];
+    for (const cnd of cands) {
+      try {
+        const r = this.ref(cnd);
+        if (formatRef(r) !== model && (f !== "auto" || r.provider.id !== prov) && r.provider.isConfigured()) return r;
+      } catch {
+        /* bỏ */
+      }
+    }
+    return undefined;
   }
 
   /** Thu khối tiến trình orchestrator về một dòng. */
@@ -685,9 +817,11 @@ class App {
       const q = at[2]!.toLowerCase();
       const head = line.slice(0, line.length - at[2]!.length - 1);
       return listFiles()
-        .filter((f) => f.toLowerCase().includes(q))
-        .sort((a, b) => (a.toLowerCase().startsWith(q) ? 0 : 1) - (b.toLowerCase().startsWith(q) ? 0 : 1) || a.length - b.length)
+        .map((f) => ({ f, s: fuzzyScore(q, f) }))
+        .filter((x) => x.s > 0)
+        .sort((a, b) => b.s - a.s || a.f.length - b.f.length)
         .slice(0, 30)
+        .map((x) => x.f)
         .map((f) => ({ value: `${head}@${f}${f.endsWith("/") ? "" : " "}`, label: "@" + f, desc: f.endsWith("/") ? "thư mục" : "" }));
     }
     if (!line.startsWith("/")) return [];
@@ -724,7 +858,21 @@ class App {
       case "/mode":
         return opts([["chat", "chat thường"], ["orch", "orchestrator"], ["agent", "đọc/sửa file, chạy lệnh"]]);
       case "/permissions":
-        return opts([["ask", "hỏi trước khi sửa"], ["edit", "tự sửa file, chạy lệnh vẫn hỏi"]]);
+        return opts([
+          ["ask", "hỏi trước khi sửa"],
+          ["edit", "tự sửa file, chạy lệnh vẫn hỏi"],
+          ["plan", "lập kế hoạch, duyệt rồi mới sửa"],
+          ["allow ", "luật cho phép: Bash(npm test:*)"],
+          ["deny ", "luật chặn: Bash(rm:*)"],
+          ["remove ", "xoá luật"],
+          ["rules", "xem luật"],
+        ]);
+      case "/fallback":
+        return opts([["auto", "model của nền tảng kia"], ["off", "tắt"], ...this.modelCache.map((m): [string, string] => [m, ""])]);
+      case "/notify":
+        return opts([["on", "bật"], ["off", "tắt"], ["60", "chỉ báo khi lượt ≥ 60 giây"], ["test", "thử thông báo"]]);
+      case "/statusline":
+        return opts([["git branch --show-current", "nhánh git"], ["off", "tắt"]]);
       case "/review":
         return opts([["on", "luôn duyệt"], ["auto", "chat chỉ soát khi có code/dài"], ["off", "tắt"]]);
       case "/verbose":
@@ -748,7 +896,13 @@ class App {
       case "/resume":
         return opts([["all", "phiên của mọi workspace"]]);
       case "/style":
-        return opts([["ngan", "ngắn gọn (mặc định)"], ["vua", "vừa đủ"], ["chi-tiet", "chi tiết"]]);
+        return opts([
+          ["ngan", "ngắn gọn (mặc định)"],
+          ["vua", "vừa đủ"],
+          ["chi-tiet", "chi tiết"],
+          ...customStyles().map((x): [string, string] => [x.name, x.description]),
+          ["new ", "tạo output style mới"],
+        ]);
       case "/skills":
         return opts([
           ["add ", "cài từ GitHub (owner/repo) hoặc đường dẫn"],
@@ -785,7 +939,10 @@ class App {
       `Workspace: ${c.bold(this.ws.name)} · ${shortPath(process.cwd())}${this.ws.notes ? c.gray(" · có ghi chú") : ""}`,
       `Chế độ:   ${c.bold(this.cfg.mode)}`,
       `Chat:     ${this.cfg.model}`,
-      `Agent:    ${this.agentModel()} · ${this.cfg.agentPerm === "edit" ? "tự sửa file" : "hỏi trước khi sửa"}`,
+      `Agent:    ${this.agentModel()} · ${this.cfg.agentPerm === "edit" ? "tự sửa file" : this.cfg.agentPerm === "plan" ? "lập kế hoạch" : "hỏi trước khi sửa"}` +
+        (this.cfg.permissions?.allow.length || this.cfg.permissions?.deny.length ? c.gray(` · luật: ${this.cfg.permissions.allow.length} allow, ${this.cfg.permissions.deny.length} deny`) : "") +
+        (this.addDirs.length ? c.gray(` · thêm ${this.addDirs.length} thư mục`) : ""),
+      `Style:    ${this.cfg.style} · dự phòng ${this.cfg.fallback} · thông báo ${this.cfg.notify ? `≥${this.cfg.notifyAfter}s` : "tắt"}${this.cfg.statusLine ? " · statusline" : ""}`,
       `Orchestrator${this.cfg.preset ? ` (preset ${c.bold(this.cfg.preset)})` : ""}:`,
       `  Planner:  ${this.cfg.planner}`,
       `  Executor: ${this.cfg.executor}`,
@@ -796,6 +953,13 @@ class App {
   }
 
   async chooseModel(key: "model" | "planner" | "executor", spec: string): Promise<string> {
+    const [m0, eff] = spec.split(/\s+/);
+    if (eff && (EFFORTS as string[]).includes(eff.toLowerCase())) {
+      const r = this.setModel(key, m0!);
+      this.cfg.effort = eff.toLowerCase() as Effort;
+      this.saveCfg();
+      return `${r} · effort ${this.cfg.effort}`;
+    }
     if (!spec) {
       const labels = { model: "Model chat", planner: "Planner (lập kế hoạch)", executor: "Executor (thực thi)" };
       out(c.dim("Đang lấy danh sách model…\n"));
@@ -844,7 +1008,7 @@ class App {
     try {
       const { h, switched, packet } = await this.handoff(label, this.history);
       this.tracer.begin();
-      const system = [SYSTEM_PROMPT, STYLE_PROMPT[this.cfg.style], this.wsNotes(), switched ? HANDOFF_NOTE : "", packet].filter(Boolean).join("\n\n");
+      const system = [SYSTEM_PROMPT, stylePrompt(this.cfg.style), this.wsNotes(), switched ? HANDOFF_NOTE : "", packet].filter(Boolean).join("\n\n");
       const res = await this.runModel({ kind: "step", label: "Trả lời", final: true, header: false }, r, {
         model: r.model,
         system,
@@ -896,7 +1060,7 @@ class App {
     out(c.yellow(`  ⎿ Tự soát (${who}): ${reviewLine(r)}`) + c.gray(` · ${r.issues.slice(0, 3).join("; ")}\n`));
     const fixed = await this.runModel({ kind: "fix", label: "Bản đã sửa", final: true }, ref, {
       model: ref.model,
-      system: system ?? [SYSTEM_PROMPT, STYLE_PROMPT[this.cfg.style], this.wsNotes()].filter(Boolean).join("\n"),
+      system: system ?? [SYSTEM_PROMPT, stylePrompt(this.cfg.style), this.wsNotes()].filter(Boolean).join("\n"),
       messages: [
         ...messages,
         { role: "assistant", content: answer },
@@ -952,7 +1116,7 @@ class App {
         skipPlan: isSimpleTask(task),
         maxSteps: this.cfg.maxSteps,
         plannerNotes: this.cfg.plannerNotes,
-        context: [STYLE_PROMPT[this.cfg.style], this.wsNotes(), switched ? HANDOFF_NOTE : ""].filter(Boolean).join("\n"),
+        context: [stylePrompt(this.cfg.style), this.wsNotes(), switched ? HANDOFF_NOTE : ""].filter(Boolean).join("\n"),
         packet,
         constraints: constraintList(this.session.ledger),
         onNotes: (notes) => addAssumptions(this.ledger(), notes),
@@ -1848,6 +2012,36 @@ class App {
         break;
       case "permissions":
       case "perm": {
+        const [sub0 = "", ...pr] = arg.split(/\s+/);
+        const ruleArg = pr.join(" ").trim();
+        if (sub0 === "allow" || sub0 === "deny" || sub0 === "remove" || sub0 === "rules" || sub0 === "list") {
+          const p = (this.cfg.permissions ??= { allow: [], deny: [] });
+          if ((sub0 === "allow" || sub0 === "deny") && ruleArg) {
+            if (!/^[A-Za-z_]+(\(.*\))?$/.test(ruleArg)) {
+              out(c.yellow("Luật dạng Tool hoặc Tool(mẫu), ví dụ Bash(npm test:*), Edit(src/**), Bash(rm:*)\n"));
+              break;
+            }
+            const other = sub0 === "allow" ? p.deny : p.allow;
+            if (other.includes(ruleArg)) other.splice(other.indexOf(ruleArg), 1);
+            if (!p[sub0].includes(ruleArg)) p[sub0].push(ruleArg);
+            this.saveCfg();
+            out(`${c.green("●")} ${sub0} ${ruleArg}\n`);
+          } else if (sub0 === "remove" && ruleArg) {
+            const n = p.allow.length + p.deny.length;
+            p.allow = p.allow.filter((r) => r !== ruleArg);
+            p.deny = p.deny.filter((r) => r !== ruleArg);
+            this.saveCfg();
+            out(n === p.allow.length + p.deny.length ? c.yellow(`Không có luật ${ruleArg}\n`) : `Đã xoá luật ${ruleArg}\n`);
+          }
+          out(
+            `${c.bold("Luật quyền agent")} ${c.gray("(deny thắng allow; khớp thì không hỏi)")}\n` +
+              `  allow: ${p.allow.length ? p.allow.map((r) => c.green(r)).join(", ") : c.gray("(trống)")}\n` +
+              `  deny:  ${p.deny.length ? p.deny.map((r) => c.red(r)).join(", ") : c.gray("(trống)")}\n` +
+              c.gray("  /permissions allow Bash(npm test:*) · /permissions deny Bash(rm:*) · /permissions remove <luật>\n") +
+              c.gray("  Luật trong .claude/settings.json của dự án cũng được claude áp dụng.\n"),
+          );
+          break;
+        }
         let v = arg;
         if (!v && stdin.isTTY)
           v =
@@ -1856,15 +2050,18 @@ class App {
               [
                 { label: "Hỏi trước khi sửa", value: "ask", hint: "tự đọc/tìm file; sửa file và chạy lệnh đều hỏi" },
                 { label: "Tự sửa file", value: "edit", hint: "chạy lệnh vẫn hỏi" },
+                { label: "Lập kế hoạch", value: "plan", hint: "chỉ đọc, trình kế hoạch để bạn duyệt rồi mới sửa" },
+                { label: "Xem luật allow/deny", value: "rules", hint: "" },
               ],
               this.cfg.agentPerm,
               { allowCustom: false },
             )) ?? "";
-        if (v === "ask" || v === "edit") {
+        if (v === "rules") return this.handleCommand("/permissions rules");
+        if (v === "ask" || v === "edit" || v === "plan") {
           this.cfg.agentPerm = v;
           this.cfg.mode = "agent";
           this.saveCfg();
-          out(`Agent → ${v === "ask" ? "hỏi trước khi sửa" : "tự sửa file"}\n`);
+          out(`Agent → ${v === "ask" ? "hỏi trước khi sửa" : v === "edit" ? "tự sửa file" : "lập kế hoạch (chỉ đọc, duyệt rồi mới sửa)"}\n`);
         }
         if (this.agentAllow.size) out(c.gray(`  Đang cho phép luôn: ${[...this.agentAllow].join(", ")} (/clear để đặt lại)\n`));
         break;
@@ -1948,6 +2145,78 @@ class App {
       case "init":
         await this.withAbort(() => this.initProject(), true);
         break;
+      case "rewind":
+      case "checkpoint": {
+        const pf = await this.rewindMenu();
+        if (pf) this.typeahead = pf;
+        break;
+      }
+      case "btw":
+        if (!arg) out(c.yellow("Dùng /btw <câu hỏi>\n"));
+        else await this.withAbort(() => this.btw(arg), true);
+        break;
+      case "add-dir": {
+        if (!arg) {
+          out(this.addDirs.length ? `Thư mục thêm cho agent: ${this.addDirs.map(shortPath).join(", ")}\n` : c.gray("Chưa thêm thư mục nào · /add-dir <thư mục>\n"));
+          break;
+        }
+        const d = resolvePath(arg.replace(/^~(?=\/|$)/, homedir()));
+        if (!dirOk(d)) out(c.yellow(`Không thấy thư mục ${d}\n`));
+        else {
+          if (!this.addDirs.includes(d)) this.addDirs.push(d);
+          out(`${c.green("●")} Agent được dùng thêm ${shortPath(d)} (trong phiên này)\n`);
+        }
+        break;
+      }
+      case "fallback": {
+        if (arg) {
+          if (arg === "auto" || arg === "off") this.cfg.fallback = arg;
+          else this.cfg.fallback = formatRef(this.ref(arg));
+          this.saveCfg();
+        }
+        const fb = this.fallbackFor(this.modelsInUse()[0]!);
+        out(`Model dự phòng: ${c.bold(this.cfg.fallback)}${fb ? c.gray(` · lúc này: ${this.modelsInUse()[0]} → ${formatRef(fb)}`) : ""}\n` +
+          c.gray("  Dùng khi model hết hạn mức 5h/tuần (theo số liệu claude/agy) hoặc báo quá tải; chỉ chuyển khi chưa in chữ nào.\n"));
+        break;
+      }
+      case "notify": {
+        const n = parseInt(arg, 10);
+        if (arg === "on" || arg === "off") this.cfg.notify = arg === "on";
+        else if (n > 0) {
+          this.cfg.notify = true;
+          this.cfg.notifyAfter = n;
+        }
+        if (arg) this.saveCfg();
+        out(`Thông báo khi xong: ${this.cfg.notify ? `bật (lượt ≥ ${this.cfg.notifyAfter} giây)` : "tắt"}\n`);
+        if (arg === "test") notify("aic", "Thử thông báo");
+        break;
+      }
+      case "statusline": {
+        if (arg === "off") this.cfg.statusLine = undefined;
+        else if (arg) this.cfg.statusLine = arg;
+        if (arg) {
+          this.saveCfg();
+          this.customStatus = "";
+          this.refreshStatusLine(true);
+        }
+        out(
+          (this.cfg.statusLine ? `Dòng trạng thái: ${c.bold(this.cfg.statusLine)}\n` : "Chưa có dòng trạng thái tuỳ chỉnh.\n") +
+            c.gray('  Lệnh nhận JSON qua stdin (model, workspace.current_dir, mode, session_id…), dòng đầu stdout được hiện dưới ô nhập.\n') +
+            c.gray('  Ví dụ: /statusline git branch --show-current · /statusline off\n'),
+        );
+        break;
+      }
+      case "hooks": {
+        const hk = this.cfg.hooks ?? {};
+        const rows = Object.entries(hk).flatMap(([ev, gs]) => (gs ?? []).flatMap((g) => g.hooks.map((h) => `  ${c.bold(ev)} ${c.gray("→")} ${h.command}`)));
+        out(
+          (rows.length ? rows.join("\n") + "\n" : c.gray("Chưa có hook nào.\n")) +
+            c.gray(`  Sửa khoá "hooks" trong ${shortPath(join(CONFIG_DIR, "config.json"))} (định dạng Claude Code):\n`) +
+            c.gray('  {"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"…"}]}],"Stop":[…],"SessionStart":[…]}}\n') +
+            c.gray("  UserPromptSubmit: exit 2 = chặn, stdout = ngữ cảnh thêm · Stop: sau mỗi lượt · PreToolUse/PostToolUse: .claude/settings.json (claude tự chạy)\n"),
+        );
+        break;
+      }
       case "export":
         out(this.exportChat(arg) + "\n");
         break;
@@ -1993,6 +2262,13 @@ class App {
         break;
       case "style": {
         let v = arg;
+        const customs = customStyles();
+        if (v.startsWith("new ")) {
+          const name = slugWs(v.slice(4).trim());
+          const f = newStyle(name);
+          out(`${c.green("●")} Đã tạo ${shortPath(f)} · sửa file rồi chọn bằng /style ${name}\n`);
+          break;
+        }
         if (!v && stdin.isTTY)
           v =
             (await pick(
@@ -2001,15 +2277,17 @@ class App {
                 { label: "Ngắn gọn", value: "ngan", hint: "đi thẳng vào ý chính (mặc định)" },
                 { label: "Vừa", value: "vua", hint: "đủ ý, có ví dụ khi cần" },
                 { label: "Chi tiết", value: "chi-tiet", hint: "giải thích đầy đủ" },
+                ...customs.map((x) => ({ label: x.name, value: x.name, hint: x.description || shortPath(x.file) })),
               ],
               this.cfg.style,
               { allowCustom: false },
             )) ?? "";
-        if (v === "ngan" || v === "vua" || v === "chi-tiet") {
-          this.cfg.style = v as Style;
+        const cs = customs.find((x) => x.name.toLowerCase() === v.toLowerCase());
+        if (v === "ngan" || v === "vua" || v === "chi-tiet" || cs) {
+          this.cfg.style = cs ? cs.name : (v as Style);
           this.saveCfg();
-          out(`Độ dài câu trả lời → ${v}\n`);
-        } else if (v) out(c.yellow("Dùng /style ngan | vua | chi-tiet\n"));
+          out(`Phong cách trả lời → ${this.cfg.style}${cs ? c.gray(" · " + shortPath(cs.file)) : ""}\n`);
+        } else if (v) out(c.yellow(`Dùng /style ngan | vua | chi-tiet${customs.length ? " | " + customs.map((x) => x.name).join(" | ") : ""} | new <tên>\n`));
         break;
       }
       case "update":
@@ -2074,6 +2352,9 @@ class App {
         stdin.pause();
       }
     }
+    const took = Date.now() - t0;
+    if (footer && this.cfg.notify && !ac.signal.aborted && took >= (this.cfg.notifyAfter ?? 30) * 1000)
+      notify("aic", `${failed ? "Lỗi" : "Xong"} sau ${fmtSec(took)}: ${this.lastPrompt.replace(/\s+/g, " ").slice(0, 80)}`);
     if (footer && stdout.isTTY) {
       const extra = [failed ? (ac.signal.aborted ? "đã dừng" : "lỗi") : "", this.queue.length ? `${this.queue.length} câu đang xếp hàng` : ""];
       out("\n" + turnFooter(Date.now() - t0, extra.filter(Boolean).join(" · ")) + "\n");
@@ -2094,10 +2375,144 @@ class App {
         return true;
       }
     }
+    // Hook kiểu Claude Code
+    if (this.cfg.hooks) {
+      if (!this.sessionStarted) {
+        this.sessionStarted = true;
+        const st = await runHooks(this.cfg.hooks, "SessionStart", { session_id: this.session.id, source: "startup" });
+        if (st.context) this.hookContext.push(st.context);
+      }
+      const h = await runHooks(this.cfg.hooks, "UserPromptSubmit", { session_id: this.session.id, prompt: line });
+      if (h.blocked) {
+        out(c.yellow(`  ⎿ Hook chặn câu hỏi: ${h.blocked}\n`));
+        return true;
+      }
+      if (h.context) this.hookContext.push(h.context);
+    }
+    this.cps().begin(this.history.length, line, this.cfg.mode);
+    this.lastPrompt = line;
     await this.withAbort(() => this.runByMode(line), true);
+    if (this.cfg.hooks?.Stop) {
+      const last = [...this.history].reverse().find((m) => m.role === "assistant");
+      await runHooks(this.cfg.hooks, "Stop", { session_id: this.session.id, prompt: line, last_assistant_message: last?.content ?? "" });
+    }
+    this.refreshStatusLine(true);
     return true;
   }
+
+  /** /rewind, Esc Esc: chọn câu hỏi để quay về trước nó. Trả về chữ để điền lại vào ô nhập. */
+  async rewindMenu(): Promise<string> {
+    const cps = this.cps();
+    const items = cps.list.map((cp, i) => ({ cp, i })).filter(({ cp }) => cp.turn < this.history.length || Object.keys(cp.files).length);
+    if (!items.length) {
+      out(c.gray("  ⎿ Chưa có câu hỏi nào để quay lại.\n"));
+      return "";
+    }
+    if (!stdin.isTTY) {
+      out(items.map(({ cp }) => `  ${cp.prompt.replace(/\s+/g, " ").slice(0, 80)}`).join("\n") + "\n");
+      return "";
+    }
+    const v = await pick(
+      "Quay lại trước câu hỏi",
+      items.reverse().map(({ cp, i }) => {
+        const n = cps.filesFrom(i).length;
+        return {
+          label: cp.prompt.replace(/\s+/g, " ").slice(0, 70),
+          value: String(i),
+          hint: `${timeAgo(cp.at)} · ${cp.mode}${n ? ` · ${n} file agent đã sửa từ đây` : ""}`,
+        };
+      }),
+      undefined,
+      { allowCustom: false },
+    );
+    if (v === undefined) return "";
+    const i = Number(v);
+    const cp = cps.list[i]!;
+    const files = cps.filesFrom(i);
+    let action = "conv";
+    if (files.length) {
+      action =
+        (await pick(
+          `Khôi phục? (${files.length} file: ${files.slice(0, 3).map(relp).join(", ")}${files.length > 3 ? "…" : ""})`,
+          [
+            { label: "Hội thoại và code", value: "both", hint: "trả file về như trước câu này" },
+            { label: "Chỉ hội thoại", value: "conv", hint: "giữ nguyên file" },
+            { label: "Chỉ code", value: "code", hint: "giữ nguyên hội thoại" },
+          ],
+          "both",
+          { allowCustom: false },
+        )) ?? "";
+      if (!action) return "";
+    }
+    if (action === "both" || action === "code") {
+      const r = cps.restoreFiles(i);
+      for (const f of r.restored) out(c.gray(`  ⎿ Trả lại ${relp(f)}\n`));
+      for (const f of r.removed) out(c.gray(`  ⎿ Xoá file agent tạo: ${relp(f)}\n`));
+      for (const f of r.failed) out(c.red(`  ⎿ Không khôi phục được ${relp(f)}\n`));
+      const skipped = cps.list.slice(i).flatMap((x) => x.skipped ?? []);
+      if (skipped.length) out(c.yellow(`  ⎿ File quá lớn, không có bản sao lưu: ${skipped.map(relp).join(", ")}\n`));
+      out(c.gray("  ⎿ Lưu ý: thay đổi do lệnh shell (Bash) không được theo dõi.\n"));
+    }
+    if (action === "both" || action === "conv") {
+      this.history.splice(cp.turn);
+      this.session.history = this.history;
+      const s = this.session;
+      if ((s.agentUpto ?? 0) > cp.turn) {
+        s.agentSessionId = undefined; // phiên claude của agent đã nhớ phần bị bỏ: lượt sau bàn giao lại từ đầu
+        s.agentUpto = 0;
+      }
+      if (s.summary && s.summary.upto > cp.turn) s.summary = undefined;
+      if (s.ledger && s.ledger.upto > cp.turn) s.ledger.upto = cp.turn;
+      this.lastRun = undefined;
+      this.save();
+      cps.truncate(i);
+      out(c.gray(`  ⎿ Đã quay về trước câu "${cp.prompt.replace(/\s+/g, " ").slice(0, 50)}" (${this.history.length} tin) · câu cũ đã điền sẵn để sửa\n`));
+      return cp.prompt;
+    }
+    cps.truncate(i);
+    return "";
+  }
+
+  /** /btw: hỏi nhanh bên lề, không lưu vào hội thoại. */
+  async btw(q: string): Promise<void> {
+    const r = this.ref(this.cfg.mode === "orchestrator" ? this.cfg.executor : this.cfg.model);
+    const h = buildHandoff(this.session, [...this.history, { role: "user", content: q }]);
+    out(c.gray(`  (bên lề · không lưu vào hội thoại)\n`));
+    await this.runModel({ kind: "step", label: "Bên lề", final: true, header: false }, r, {
+      model: r.model,
+      system: [SYSTEM_PROMPT, "Đây là câu hỏi bên lề: trả lời thật ngắn.", this.wsNotes()].filter(Boolean).join("\n\n"),
+      messages: h.messages,
+      signal: this.abort?.signal,
+    });
+  }
 }
+
+/** Đường dẫn gọn: tương đối thư mục làm việc nếu nằm trong đó. */
+const relp = (f: string) => (f.startsWith(process.cwd() + "/") ? f.slice(process.cwd().length + 1) : shortPath(f));
+
+/** Điểm khớp mờ cho gợi ý @file: chuỗi con > đầu tên file > các ký tự theo thứ tự. 0 = không khớp. */
+function fuzzyScore(q: string, f: string): number {
+  if (!q) return 1;
+  const fl = f.toLowerCase();
+  const base = fl.slice(fl.lastIndexOf("/", fl.length - 2) + 1);
+  if (base.startsWith(q)) return 1000;
+  if (fl.startsWith(q)) return 900;
+  const i = fl.indexOf(q);
+  if (i >= 0) return 800 - Math.min(i, 300) + (base.includes(q) ? 100 : 0);
+  let j = 0;
+  let score = 400;
+  let prev = -1;
+  for (let k = 0; k < fl.length && j < q.length; k++)
+    if (fl[k] === q[j]) {
+      if (prev >= 0 && k !== prev + 1) score -= Math.min(k - prev, 20);
+      prev = k;
+      j++;
+    }
+  return j === q.length ? Math.max(1, score) : 0;
+}
+
+/** Lỗi hết hạn mức / quá tải: thử lại bằng model dự phòng. */
+const LIMIT_RE = /rate.?limit|usage limit|quota|exhaust|overload|529|too many requests|limit reached|resource_exhausted|hết hạn mức/i;
 
 /** Gõ chữ thường cũng thoát được, như shell. */
 const EXIT_WORDS = /^(exit|quit|:q!?|:wq|thoát|thoat|bye)$/i;
@@ -2250,7 +2665,7 @@ async function main() {
       prompt: multi.length ? c.gray("… ") : "❯ ",
       history,
       suggest: (l) => (multi.length ? [] : app.suggest(l)),
-      placeholder: multi.length ? undefined : "Hỏi gì đó · / lệnh · @ file · ! shell · ctrl+o chi tiết · \\⏎ xuống dòng",
+      placeholder: multi.length ? undefined : "Hỏi gì đó · / lệnh · @ file · ! shell · esc esc quay lại · \\⏎ xuống dòng",
       echo: true,
       status: () => app.statusLine(),
       onShiftTab: () => app.cycleMode(),
@@ -2261,6 +2676,10 @@ async function main() {
       if (res.signal === "expand") {
         prefill = res.line ?? "";
         await app.openDetails();
+        continue;
+      }
+      if (res.signal === "rewind") {
+        prefill = await app.rewindMenu();
         continue;
       }
       // Ctrl+C ở dòng trống: bấm lần nữa trong 2 giây để thoát

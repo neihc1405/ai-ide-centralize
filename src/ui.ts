@@ -6,6 +6,7 @@ export const c = {
   bold: wrap("1", "22"),
   italic: wrap("3", "23"),
   underline: wrap("4", "24"),
+  strike: wrap("9", "29"),
   red: wrap("31", "39"),
   green: wrap("32", "39"),
   yellow: wrap("33", "39"),

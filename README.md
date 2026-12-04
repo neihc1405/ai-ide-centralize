@@ -1,4 +1,4 @@
-# ai-centralize (v0.9)
+# ai-centralize (v0.10)
 
 CLI chat trong terminal kiểu Claude Code, chọn được model của **Claude** và **Gemini** (dùng hạn mức gói Pro, không API key):
 
@@ -94,8 +94,15 @@ aic -w shop-api -c                           # mở workspace shop-api, tiếp t
 | orchestrator | `⏵⏵ orchestrator` | model mạnh lập kế hoạch, model rẻ làm từng bước |
 | agent, hỏi trước khi sửa | `⏵⏵⏵ agent · hỏi trước khi sửa` | Claude tự đọc/tìm file trong thư mục hiện tại; sửa file và chạy lệnh đều hiện hộp xin phép |
 | agent, tự sửa file | `⏵⏵⏵ agent · tự sửa file` | tự sửa file, chạy lệnh vẫn hỏi |
+| agent, lập kế hoạch | `⏸ agent · lập kế hoạch` | chỉ đọc, trình kế hoạch; bạn duyệt (tự sửa / hỏi từng lần / lập tiếp) rồi mới làm |
 
-Hộp xin phép có 3 lựa chọn: **Có** (lần này), **Có, không hỏi lại tool này trong phiên** (đặt lại bằng `/clear`), **Không** (Esc, Claude sẽ hỏi bạn muốn làm cách khác).
+Hộp xin phép có 4 lựa chọn: **Có** (lần này), **Có, không hỏi lại tool này trong phiên** (đặt lại bằng `/clear`), **Có, luôn cho phép `Bash(git commit:*)`** (lưu thành luật allow), **Không** (Esc, Claude sẽ hỏi bạn muốn làm cách khác).
+
+Từ 0.10 (học từ Claude Code và agy):
+- **Danh sách việc**: agent dùng TaskCreate/TaskUpdate (hoặc TodoWrite ở bản claude cũ), aic hiện thành checklist `☐ ◼ ☒`.
+- **Luật quyền** kiểu Claude Code: `/permissions allow Bash(npm test:*)`, `/permissions deny Bash(rm:*)`, `Edit(src/**)`. deny thắng allow; khớp thì không hỏi.
+- **Điểm khôi phục**: trước khi agent sửa/ghi file, aic chép bản cũ. `Esc Esc` (ô nhập trống) hoặc `/rewind`: chọn câu hỏi, khôi phục hội thoại, code hoặc cả hai; câu cũ được điền lại để sửa. Thay đổi do lệnh shell không được theo dõi (giống Claude Code).
+- `/add-dir <thư mục>`: agent dùng thêm thư mục ngoài thư mục làm việc (`--add-dir`).
 Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, Edit, Write, Bash. Nếu model chat là agy, agent dùng `claude:sonnet` vì agy chưa hỗ trợ hỏi phép từng thao tác. Lệnh shell chỉ đọc (như `ls`, `cat`) Claude tự chạy không hỏi, giống Claude Code.
 
 ## Giao diện và % hạn mức
@@ -131,6 +138,8 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 - `Ctrl+O` ở chế độ agent: xem kết quả đầy đủ của từng tool (Read, Bash…) của lượt vừa rồi.
 - `@đường/dẫn`: đính kèm file hoặc thư mục (gợi ý tên file khi gõ).
 - `!lệnh`: chạy lệnh shell trong thư mục hiện tại, kết quả được gửi kèm câu hỏi tiếp theo.
+- `Esc Esc` ở ô trống: quay lại một câu hỏi trước (như `/rewind`). Gợi ý `@file` khớp mờ (`@clits` → `src/cli.ts`).
+- Lượt chạy ≥ 30 giây: chuông terminal + thông báo hệ thống khi xong (`/notify on|off|<giây>`).
 - Mỗi phiên tự lưu vào `~/.ai-centralize/sessions/` (theo workspace). `/resume` hoặc `aic -r` để mở lại, `aic -c` để tiếp tục phiên gần nhất.
 
 ## Lệnh trong REPL
@@ -151,7 +160,16 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 | `/rounds <0-5>` | Số lần sửa tối đa khi chưa đạt (mặc định 2) |
 | `/skills`, `/tên-skill [yêu cầu]` | Xem, gọi, cài, tạo skill |
 | `/plugin` | Cài/bật/tắt/cập nhật/gỡ plugin, duyệt marketplace |
-| `/style ngan\|vua\|chi-tiet` | Độ dài câu trả lời (mặc định ngắn) |
+| `/style ngan\|vua\|chi-tiet\|<style>` | Độ dài/phong cách trả lời. `/style new <tên>` tạo output style (định dạng Claude Code: `.md` có frontmatter `name`, `description`); đọc cả `~/.claude/output-styles`, `.claude/output-styles` |
+| `/rewind` (Esc Esc) | Quay lại trước một câu hỏi: hội thoại, code agent đã sửa, hoặc cả hai |
+| `/btw <câu hỏi>` | Hỏi nhanh bên lề: dùng ngữ cảnh hiện tại, không lưu vào hội thoại (như `/btw` của agy) |
+| `/permissions allow\|deny\|remove <luật>` | Luật quyền agent kiểu Claude Code |
+| `/add-dir <thư mục>` | Thêm thư mục cho agent |
+| `/fallback auto\|off\|provider:model` | Model dự phòng: khi model hết hạn mức (theo % từ CLI) hoặc báo 429/quá tải, tự chuyển sang nền tảng kia (auto) |
+| `/notify on\|off\|<giây>\|test` | Thông báo khi lượt dài xong |
+| `/statusline <lệnh>\|off` | Thêm dòng trạng thái do lệnh shell in ra (nhận JSON qua stdin như Claude Code) |
+| `/hooks` | Xem hook UserPromptSubmit / Stop / SessionStart (khoá `hooks` trong config.json, định dạng Claude Code) |
+| `/model <model> <effort>` | Chọn model kèm mức effort, ví dụ `/model claude:opus high` |
 | `/ws`, `/workspace` | Workspace: tạo, đổi, đổi tên, xoá, thư mục, ghi chú, model riêng |
 | `/expand` (hoặc Ctrl+O) | Mở/thu gọn chi tiết từng bước của lượt orchestrator vừa rồi |
 | `/usage` | % hạn mức gói còn lại (5 giờ, tuần) + giờ hồi + token đã dùng |
@@ -266,6 +284,8 @@ Tất cả nằm trong `~/.ai-centralize` (đổi bằng `AIC_HOME`), không b�
 | `workspaces.json` | danh sách workspace (thư mục, ghi chú, model riêng), workspace đang dùng |
 | `sessions/*.json` | các phiên chat (kèm tóm tắt chạy) |
 | `quota.json` | % hạn mức gần nhất của Claude và agy |
+| `checkpoints/*.json` | bản sao file trước khi agent sửa (cho `/rewind`), theo phiên |
+| `output-styles/*.md` | output style tuỳ chỉnh |
 | `input-history.json` | lịch sử câu đã gõ (↑/↓, Ctrl+R) |
 | `skills/`, `commands/`, `plugins/` | skill, lệnh tuỳ chỉnh, plugin đã cài |
 | `app/` | mã nguồn do trình cài đặt quản lý (Windows: `%LOCALAPPDATA%\ai-centralize\app`) |
@@ -325,7 +345,11 @@ src/
   orchestrator.ts    planner → executor → tổng hợp → duyệt
   liveblock.ts       khối tiến trình cập nhật tại chỗ, thu gọn khi xong
   viewer.ts          màn hình chi tiết mở/thu gọn (Ctrl+O)
-  agent.ts           chế độ agent (claude -p, hỏi phép từng thao tác)
+  agent.ts           chế độ agent (claude -p, hỏi phép từng thao tác, plan mode, danh sách việc)
+  checkpoint.ts      điểm khôi phục file cho /rewind
+  permrules.ts       luật allow/deny kiểu Claude Code
+  hooks.ts           hook UserPromptSubmit/Stop/SessionStart, thông báo
+  styles.ts          output style tuỳ chỉnh
   context.ts         tóm tắt chạy + chuyển giao ngữ cảnh khi đổi model
   workspace.ts       workspace (~/.ai-centralize/workspaces.json)
   session.ts         lưu/mở lại phiên
@@ -341,6 +365,8 @@ src/
     subprocess.ts    chạy CLI con, gộp lịch sử thành prompt
     registry.ts      phân tích "provider:model"
 ```
+
+So sánh tính năng claude CLI / agy / aic và lý do chọn: [docs/feature-study.md](docs/feature-study.md).
 
 Thêm nền tảng mới: viết class cài `Provider`, đăng ký trong `registry.ts`.
 
