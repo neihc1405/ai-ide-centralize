@@ -19,6 +19,7 @@ import { pick } from "./picker.js";
 import { c, cols, fmtNum, fmtSec, out } from "./ui.js";
 import { UsageTracker } from "./usage.js";
 import { runAgentTurn, toolPreview, toolTitle, type Decision } from "./agent.js";
+import { runInstaller, updateNotice } from "./update.js";
 
 const SYSTEM_PROMPT = "Bạn là trợ lý lập trình trong terminal. Trả lời ngắn gọn, chính xác, dùng markdown khi cần.";
 
@@ -807,13 +808,17 @@ async function main() {
   const args = process.argv.slice(2);
 
   if (args.includes("-h") || args.includes("--help")) {
-    out(`Cách dùng: aic [-c | -r] [--model M] [--planner M] [--executor M] [--mode chat|orch|agent] [-p "câu hỏi" | --orch "nhiệm vụ"]
+    out(`Cách dùng: aic update | aic uninstall [--purge]
+       aic [-c | -r] [--model M] [--planner M] [--executor M] [--mode chat|orch|agent] [-p "câu hỏi" | --orch "nhiệm vụ"]
   -c, --continue   tiếp tục phiên gần nhất trong thư mục này
   -r, --resume     chọn phiên cũ để mở lại
   --model/--planner/--executor/--mode chỉ áp dụng cho lần chạy này; dùng lệnh / trong REPL để lưu.
 \n${HELP}\n`);
     return;
   }
+  // aic update · aic uninstall [--purge]  (giống claude update)
+  if (args[0] === "update" || args[0] === "upgrade") process.exit(runInstaller());
+  if (args[0] === "uninstall") process.exit(runInstaller({ uninstall: true, purge: args.includes("--purge") }));
   if (args.includes("-v") || args.includes("--version")) {
     out(`ai-centralize ${VERSION}\n`);
     return;
@@ -855,6 +860,8 @@ async function main() {
       c.gray(`  đăng nhập: ${prov} ${c.gray("(chỉ dùng hạn mức gói, không API key)")}`),
     ]) + "\n",
   );
+  const latest = updateNotice(VERSION);
+  if (latest) out(c.yellow(`  ✻ Có bản mới (${latest}, đang dùng ${VERSION}) · chạy: aic update\n`));
 
   // -c: phiên gần nhất trong thư mục này · -r: chọn phiên
   if (args.includes("-c") || args.includes("--continue")) {

@@ -1,7 +1,15 @@
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { c, cols, displayWidth, fit } from "./ui.js";
 
-export const VERSION = "0.4.0";
+/** Phiên bản lấy từ package.json (một nguồn duy nhất, aic update so sánh với bản trên GitHub). */
+export const VERSION: string = (() => {
+  try {
+    return String(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
+  } catch {
+    return "0.0.0";
+  }
+})();
 
 /** Màn chào có khung: tên, phiên bản, thư mục, model, trạng thái đăng nhập. */
 export function banner(lines: string[]): string {
