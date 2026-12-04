@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.env
+# file tạm và bản sao lưu cục bộ
+scratch/
+.DS_Store
+*.log

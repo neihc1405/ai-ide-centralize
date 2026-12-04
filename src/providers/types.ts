@@ -1,0 +1,65 @@
+// Lớp provider chung: mọi nền tảng AI cắm vào CLI qua interface này.
+
+export type Role = "user" | "assistant";
+
+export interface ChatMessage {
+  role: Role;
+  content: string;
+}
+
+export interface Usage {
+  inputTokens: number;
+  outputTokens: number;
+}
+
+/** Quyền dùng tool của model: chỉ chat, được đọc file, hoặc được sửa file (trong thư mục đang đứng). */
+export type ToolsMode = "off" | "read" | "edit";
+
+/** Một lần model gọi tool, để hiện kiểu Claude Code: ⏺ Read(src/cli.ts) ⎿ Đọc 120 dòng. */
+export interface ToolEvent {
+  id: string;
+  name: string;
+  /** Tham số chính, ví dụ đường dẫn file hoặc lệnh. */
+  detail: string;
+  state: "start" | "done" | "error";
+  output?: string;
+  /** Tham số gốc của tool (để hiện diff khi sửa file). */
+  input?: Record<string, any>;
+}
+
+export interface ChatRequest {
+  model: string;
+  messages: ChatMessage[];
+  system?: string;
+  maxTokens?: number;
+  /** Gọi mỗi khi có đoạn text mới (streaming). */
+  onText?: (delta: string) => void;
+  /** Trạng thái phụ (ví dụ "đang dùng tool ls") để hiện trên spinner. */
+  onStatus?: (status: string) => void;
+  signal?: AbortSignal;
+  /** Mặc định "off": chạy trong thư mục tạm rỗng, không tool. */
+  tools?: ToolsMode;
+  /** Thư mục làm việc khi có tool (thường là thư mục bạn đang đứng). */
+  cwd?: string;
+  onTool?: (e: ToolEvent) => void;
+}
+
+export interface ChatResult {
+  text: string;
+  usage: Usage;
+  /** Thời gian xử lý phía API (nếu CLI báo), để tách khỏi thời gian khởi động CLI. */
+  apiMs?: number;
+}
+
+export interface Provider {
+  /** Tiền tố dùng trong tên model, ví dụ "claude" trong "claude:claude-sonnet-5-5". */
+  readonly id: string;
+  readonly displayName: string;
+  /** Model gợi ý sẵn, dùng khi chưa gọi được API liệt kê model. */
+  readonly suggestedModels: string[];
+  isConfigured(): boolean;
+  /** Mô tả ngắn cách cấu hình xác thực còn thiếu. */
+  authHint(): string;
+  listModels(): Promise<string[]>;
+  chat(req: ChatRequest): Promise<ChatResult>;
+}

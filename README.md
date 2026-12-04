@@ -1,0 +1,126 @@
+# ai-centralize (v0.4)
+
+CLI chat trong terminal, chọn được model của **Claude** và **Gemini**, có chế độ **orchestrator**:
+model mạnh lập kế hoạch, model trung bình thực thi từng bước để tiết kiệm token.
+
+## Xác thực: chỉ dùng hạn mức gói đã mua
+
+CLI này **không dùng API key hay API credit**. Mỗi lượt gọi chạy binary gốc như bạn tự gõ:
+
+- Claude: `claude -p` (Claude Code), đã đăng nhập Claude Pro bằng `claude` rồi `/login`.
+- Gemini: `agy -p` (Antigravity CLI), đã đăng nhập Google AI Pro.
+
+Để chắc chắn không bao giờ tính vào API credit, tiến trình con bị gỡ các biến
+`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`
+(và cờ Bedrock/Vertex) trước khi chạy. Claude Code vốn ưu tiên `ANTHROPIC_API_KEY` nếu có.
+
+CLI không đọc, copy hay dùng lại token của `claude`/`agy`. Lấy token OAuth của gói Pro
+để gọi API trực tiếp bị cả Anthropic và Google cấm. Chỉ dùng cho riêng bạn, tránh chạy vòng lặp tự động dài không người trông.
+
+## Cài và chạy
+
+```bash
+npm install       # chỉ cài công cụ build, không có SDK API
+npm run build
+npm start                                # vào REPL
+npm link                                 # tuỳ chọn: có lệnh `aic` toàn cục
+```
+
+Chạy một lần không vào REPL:
+
+```bash
+aic -p "giải thích closure trong JS"
+aic --model agy:gemini-4-carbon-low -p "viết regex email"
+aic --model claude:haiku -p "2+2?"
+aic --orch "viết script bash backup thư mục ~/code lên S3, kèm hướng dẫn"
+aic --mode agent -p "chạy test và sửa lỗi"   # agent; không có terminal thì mọi thao tác sửa bị từ chối
+aic -c                                       # tiếp tục phiên gần nhất trong thư mục này
+aic -r                                       # chọn phiên cũ để mở lại
+```
+
+## Ba chế độ (Shift+Tab để đổi)
+
+| Chế độ | Dòng trạng thái | Làm gì |
+|---|---|---|
+| chat | `⏵ chat` | 1 model trả lời, không đụng file |
+| orchestrator | `⏵⏵ orchestrator` | model mạnh lập kế hoạch, model rẻ làm từng bước |
+| agent, hỏi trước khi sửa | `⏵⏵⏵ agent · hỏi trước khi sửa` | Claude tự đọc/tìm file trong thư mục hiện tại; sửa file và chạy lệnh đều hiện hộp xin phép |
+| agent, tự sửa file | `⏵⏵⏵ agent · tự sửa file` | tự sửa file, chạy lệnh vẫn hỏi |
+
+Hộp xin phép có 3 lựa chọn: **Có** (lần này), **Có, không hỏi lại tool này trong phiên** (đặt lại bằng `/clear`), **Không** (Esc, Claude sẽ hỏi bạn muốn làm cách khác).
+Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, Edit, Write, Bash. Nếu model chat là agy, agent dùng `claude:sonnet` vì agy chưa hỗ trợ hỏi phép từng thao tác. Lệnh shell chỉ đọc (như `ls`, `cat`) Claude tự chạy không hỏi, giống Claude Code.
+
+## Phím tắt và cú pháp
+
+- `Esc` hoặc `Ctrl+C` khi đang trả lời: dừng. `Ctrl+C` khi đang gõ: xoá dòng; ở dòng trống bấm 2 lần để thoát.
+- `\` cuối dòng rồi Enter: viết tiếp dòng sau. `↑/↓`: lịch sử.
+- `@đường/dẫn`: đính kèm file hoặc thư mục (gợi ý tên file khi gõ).
+- `!lệnh`: chạy lệnh shell trong thư mục hiện tại, kết quả được gửi kèm câu hỏi tiếp theo.
+- Mỗi phiên tự lưu vào `~/.ai-centralize/sessions/`. `/resume` hoặc `aic -r` để mở lại, `aic -c` để tiếp tục phiên gần nhất.
+
+## Lệnh trong REPL
+
+| Lệnh | Tác dụng |
+|---|---|
+| `/model` | Mở bộ chọn model chat (↑/↓, gõ để lọc, Enter) |
+| `/planner` | Mở bộ chọn model lập kế hoạch |
+| `/executor` | Mở bộ chọn model thực thi |
+| `/model <provider:model>` | Chọn thẳng bằng tên, ví dụ `/executor agy:gemini-4-neon-high` |
+| `/models [claude\|agy]` | Liệt kê model |
+| `/mode chat\|orch` | Chuyển chat / orchestrator / agent |
+| `/permissions` | Quyền agent: hỏi trước khi sửa, hay tự sửa file |
+| `/resume`, `/compact`, `/context`, `/cost` | Mở lại phiên, tóm tắt hội thoại, xem ngữ cảnh, xem token |
+| `/orch <nhiệm vụ>` | Chạy 1 nhiệm vụ bằng orchestrator |
+| `/review on\|off` | Planner duyệt lại câu trả lời cuối |
+| `/status`, `/usage`, `/clear`, `/exit` | |
+
+## Chọn model
+
+Bộ chọn gộp hai nguồn:
+
+- `claude:` các model của Claude Code (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `opus`, `sonnet`, `haiku`), tính vào gói Claude Pro.
+- `agy:` mọi model trong `agy models` (Gemini 4, `gemini-pro-orchestrator`, và cả Claude qua Antigravity), tính vào gói Google AI Pro.
+
+Gõ một tên không có trong danh sách rồi Enter để dùng tên đó. Lựa chọn trong REPL được lưu vào
+`~/.ai-centralize/config.json` (đổi thư mục bằng `AIC_HOME`). Cờ `--model`, `--planner`, `--executor`
+chỉ áp dụng cho một lần chạy:
+
+```bash
+aic --planner claude:opus --executor agy:gemini-4-carbon-low --orch "..."
+```
+
+## Orchestrator hoạt động thế nào
+
+1. **Planner** (mặc định `claude:claude-opus-5-5`) nhận nhiệm vụ, trả về kế hoạch JSON 1–6 bước.
+2. **Executor** (mặc định `agy:gemini-4-carbon-low`) chạy lần lượt từng bước, thấy kết quả các bước trước.
+3. Nếu nhiều bước, executor gộp thành câu trả lời cuối.
+4. Tuỳ chọn `/review on`: planner duyệt lại (tốn thêm token model mạnh).
+
+Model mạnh chỉ đọc nhiệm vụ và viết kế hoạch ngắn, phần sinh nội dung dài do model rẻ làm, nên tốn ít hạn mức của model mạnh hơn. `/usage` cho thấy token theo từng model.
+
+## Cấu trúc
+
+```
+src/
+  cli.ts             REPL, lệnh, chế độ một lần
+  picker.ts          bộ chọn bằng phím mũi tên
+  orchestrator.ts    planner → executor → tổng hợp → duyệt
+  config.ts          đọc/ghi ~/.ai-centralize/config.json
+  usage.ts           đếm token theo model
+  providers/
+    types.ts         interface Provider chung
+    claude-cli.ts    Claude qua `claude -p --output-format stream-json`
+    agy-cli.ts       Antigravity qua `agy -p`, danh sách từ `agy models`
+    subprocess.ts    chạy CLI con, gộp lịch sử thành prompt
+    registry.ts      phân tích "provider:model"
+```
+
+Thêm nền tảng mới: viết class cài `Provider`, đăng ký trong `registry.ts`.
+
+## Giả định (cần xác nhận)
+
+- **`agy`** (đã xác nhận với bản 1.5.24): gọi `agy -p "<prompt>" --model <tên>`, đọc text thuần. Mỗi lần gọi nạp khoảng 19 nghìn token ngữ cảnh và mất khoảng 13 giây, nên số token của `agy` trong `/usage` là ước lượng (~4 ký tự/token, cộng 19k). Đổi cách gọi bằng `AIC_AGY_ARGS` nếu cần.
+- `claude` và `agy` được tìm trong PATH, rồi trong `~/.local/bin`, nên không cần thêm vào PATH.
+- `agy models` có cả `gemini-pro-orchestrator` (`-neon`, `-argon`) và Claude Opus/Sonnet 5.5. Dùng `/models agy` để xem.
+- Backend `cli` không giữ phiên giữa các lần gọi: lịch sử được gộp vào prompt mỗi lượt. Mỗi lần gọi `claude -p` còn tốn vài nghìn token ngữ cảnh khởi động (hook, setting của bạn).
+- Tên `opus`, `sonnet`, `haiku` dùng được với backend `cli` của Claude.
