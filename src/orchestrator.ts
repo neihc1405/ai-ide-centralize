@@ -24,7 +24,7 @@ export interface Phase {
   label: string;
   /** true: kết quả của lượt này là câu trả lời cuối, nên hiện ra theo luồng. */
   final: boolean;
-  /** false: không in dòng tiêu đề "⏺ nhãn (model)", chữ bắt đầu bằng "⏺ " (kiểu chat). */
+  /** false: không in dòng tiêu đề "● nhãn (model)", chữ bắt đầu bằng "● " (kiểu chat). */
   header?: boolean;
   /** Chữ trên spinner (mặc định = label). */
   spin?: string;

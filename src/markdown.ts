@@ -57,11 +57,9 @@ function renderTable(rows: string[], width: number): string[] {
   }
   const pad = (s: string, w: number) => s + " ".repeat(Math.max(0, w - displayWidth(s)));
   const line = (l: string, m: string, r: string) => c.gray(l + widths.map((w) => "─".repeat(w + 2)).join(m) + r);
-  let wrapped = false;
   const rowLines = (r: string[], head: boolean) => {
     const parts = r.map((cell, i) => wrapText(cell, widths[i]!));
     const h = Math.max(...parts.map((p) => p.length));
-    if (h > 1 && !head) wrapped = true;
     const res: string[] = [];
     for (let k = 0; k < h; k++)
       res.push(
@@ -77,7 +75,7 @@ function renderTable(rows: string[], width: number): string[] {
   if (body.length) outL.push(line("├", "┼", "┤"));
   body.forEach((b, i) => {
     outL.push(...b);
-    if (wrapped && i < body.length - 1) outL.push(line("├", "┼", "┤"));
+    if (i < body.length - 1) outL.push(line("├", "┼", "┤"));
   });
   outL.push(line("└", "┴", "┘"));
   return outL;
@@ -127,17 +125,17 @@ export class MarkdownStream {
   private live: boolean;
 
   /**
-   * first: tiền tố cho dòng đầu tiên (ví dụ "⏺ "), các dòng sau dùng indent.
+   * first: tiền tố cho dòng đầu tiên (ví dụ "● "), các dòng sau dùng indent.
    * sink: nơi ghi (mặc định màn hình); có sink riêng thì không hiện chữ dở dang.
    */
-  constructor(indent = "", first?: string, sink?: (s: string) => void, private maxW = 100) {
+  constructor(indent = "", first?: string, sink?: (s: string) => void, private maxW = 140) {
     this.rest = indent;
     this.indent = first ?? indent;
     this.sink = sink ?? out;
     this.live = !sink && isTTY;
   }
 
-  /** Chữ thường: giới hạn ~100 cột cho dễ đọc. */
+  /** Chữ thường: dùng gần hết bề ngang (tối đa 140 cột). */
   private width(): number {
     return Math.min(cols() - displayWidth(this.rest) - 1, this.maxW);
   }
@@ -268,7 +266,7 @@ export function renderMarkdown(text: string, indent = "", first?: string): void 
 }
 
 /** Markdown → các dòng đã định dạng (dùng cho trình xem chi tiết). */
-export function renderMarkdownLines(text: string, indent = "", maxW = 100): string[] {
+export function renderMarkdownLines(text: string, indent = "", maxW = 140): string[] {
   let buf = "";
   const s = new MarkdownStream(indent, undefined, (t) => (buf += t), maxW);
   s.push(text.trim() + "\n");

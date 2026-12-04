@@ -33,7 +33,7 @@ export class LiveBlock {
     if (isTTY) {
       this.render();
       this.timer = setInterval(() => this.render(), 120);
-    } else out(`⏺ ${this.title}\n`);
+    } else out(`● ${this.title}\n`);
     return this;
   }
 
@@ -82,7 +82,7 @@ export class LiveBlock {
     this.frame = (this.frame + 1) % FRAMES.length;
     const running = this.items.some((i) => i.state === "run");
     const head = fit(
-      `${running ? c.orange("⏺") : c.green("⏺")} ${c.bold(this.title)} ${c.gray(`· ${fmtSec(Date.now() - this.t0)} · ${this.hint}`)}`,
+      `${running ? "●" : c.green("●")} ${c.bold(this.title)} ${c.gray(`· ${fmtSec(Date.now() - this.t0)} · ${this.hint}`)}`,
       cols() - 1,
     );
     const lines = [head, ...this.items.map((it, i) => this.line(it, i === 0))];

@@ -1,5 +1,6 @@
 import { findCommand, flattenMessages, runProcess } from "./subprocess.js";
 import type { ChatRequest, ChatResult, Provider } from "./types.js";
+import { noteClaudeRateLimit } from "../quota.js";
 
 /**
  * Claude qua binary `claude` (Claude Code) gốc, đăng nhập bằng tài khoản Claude Pro của bạn.
@@ -38,6 +39,7 @@ export class ClaudeCliProvider implements Provider {
       "--no-session-persistence",
     ];
     if (tools.length) args.push("--allowedTools", tools.join(","));
+    if (req.effort) args.push("--effort", req.effort);
     if (mode === "edit") args.push("--permission-mode", "acceptEdits");
     // Bỏ hook, plugin, MCP và skill của cấu hình người dùng: mỗi lần gọi khởi động nhanh hơn
     // và đỡ vài nghìn token ngữ cảnh. Tắt bằng AIC_CLAUDE_FULL=1.
@@ -70,7 +72,8 @@ export class ClaudeCliProvider implements Provider {
       } catch {
         return;
       }
-      if (ev.type === "stream_event" && ev.event?.type === "content_block_delta" && ev.event.delta?.type === "text_delta") {
+      if (ev.type === "rate_limit_event") noteClaudeRateLimit(ev.rate_limit_info);
+      else if (ev.type === "stream_event" && ev.event?.type === "content_block_delta" && ev.event.delta?.type === "text_delta") {
         streamed = true;
         emitText(ev.event.delta.text);
       } else if (ev.type === "stream_event" && ev.event?.type === "message_start" && text && !text.endsWith("\n\n")) {

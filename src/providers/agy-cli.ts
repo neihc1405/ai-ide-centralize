@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import { findCommand, flattenMessages, runProcess } from "./subprocess.js";
 import type { ChatRequest, ChatResult, Provider } from "./types.js";
+import { refreshAgy } from "../quota.js";
 
 /**
  * Gemini qua Antigravity CLI (`agy`) gốc ở chế độ headless, đăng nhập bằng tài khoản Google AI Pro của bạn.
@@ -81,6 +82,7 @@ export class AgyCliProvider implements Provider {
       .map((a) =>
         a.replace("{prompt}", () => prompt).replace("{model}", () => req.model).replace("{mode}", () => agyMode),
       );
+    if (req.effort && !args.includes("--effort")) args.push("--effort", req.effort);
     const json = args.includes("stream-json");
 
     let buf = "";
@@ -164,6 +166,7 @@ export class AgyCliProvider implements Provider {
       },
     });
     handle(buf);
+    void refreshAgy(true); // cập nhật % hạn mức sau mỗi lượt
     if (error) throw new Error(error);
     if (!text && final) emitText(final);
     const est = (s: string) => Math.ceil(s.length / 4);

@@ -1,4 +1,4 @@
-# ai-centralize (v0.6)
+# ai-centralize (v0.7)
 
 CLI chat trong terminal kiểu Claude Code, chọn được model của **Claude** và **Gemini** (dùng hạn mức gói Pro, không API key):
 
@@ -6,7 +6,8 @@ CLI chat trong terminal kiểu Claude Code, chọn được model của **Claude
 - **Workspace** chat riêng: phiên, thư mục, ghi chú, model riêng cho từng dự án.
 - **Đổi model giữa chừng vẫn liền mạch**: model mới nhận tóm tắt chạy + tin gần nhất.
 - **Skill, plugin, marketplace** cùng định dạng Claude Code, chạy được với cả Gemini.
-- Output gọn: markdown có ngắt dòng, bảng vừa màn hình, orchestrator thu gọn (Ctrl+O để xem chi tiết).
+- Giao diện kiểu Claude Code: câu hỏi hiện thành dải `❯` nền xám, câu trả lời mở đầu bằng `●`, bảng có viền đầy đủ, dòng `✻ Đã nghĩ 4s · xong lúc 12:10` cuối mỗi lượt, thao tác của agent gộp thành một dòng (`Đọc 3 file · Chạy 2 lệnh shell · 1 lỗi`), orchestrator thu gọn (Ctrl+O để xem chi tiết).
+- **% hạn mức gói còn lại** (5 giờ và tuần) của các model đang dùng, ngay dưới ô nhập và trong `/usage`, lấy từ chính `claude` và `agy`.
 - Cài/cập nhật một dòng trên macOS, Linux, Windows.
 
 ```bash
@@ -95,11 +96,37 @@ aic -w shop-api -c                           # mở workspace shop-api, tiếp t
 Hộp xin phép có 3 lựa chọn: **Có** (lần này), **Có, không hỏi lại tool này trong phiên** (đặt lại bằng `/clear`), **Không** (Esc, Claude sẽ hỏi bạn muốn làm cách khác).
 Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, Edit, Write, Bash. Nếu model chat là agy, agent dùng `claude:sonnet` vì agy chưa hỗ trợ hỏi phép từng thao tác. Lệnh shell chỉ đọc (như `ls`, `cat`) Claude tự chạy không hỏi, giống Claude Code.
 
+## Giao diện và % hạn mức
+
+```
+ ▗▆▆▖   ai-centralize v0.7.0
+▐█▘▝█▌  claude:haiku → agy:gemini-4-carbon-low · orchestrator · Claude Pro + Google AI Pro
+ ▝▀▀▘   ~/workspace/ai-centralize
+
+❯ viết hàm python kiểm tra số nguyên tố                         ← dải nền xám
+● Orchestrator · kế hoạch 1 bước · 4.0s · ctrl+o xem từng bước
+● …câu trả lời…
+✻ Đã nghiền ngẫm 21s · xong lúc 00:24
+──────────────────────────────────────────────────────────────
+❯ Hỏi gì đó · / lệnh · @ file · ! shell …
+──────────────────────────────────────────────────────────────
+  ⏵⏵ orchestrator · claude:haiku → agy:gemini-4-carbon-low (shift+tab đổi)
+  ▣ default · ~173 token · Claude 5h 60% · 7d 75% │ Gemini 5h 78% · 7d 12%
+```
+
+% hạn mức chỉ lấy từ dữ liệu CLI chính thức tự in ra, không đọc token, không gọi API:
+- **Claude**: event `rate_limit_event` trong `claude -p --output-format stream-json` (cập nhật sau mỗi lượt dùng Claude).
+- **Gemini / Claude-GPT qua agy**: `agy usage --json` (chạy nền lúc mở và sau mỗi lượt agy).
+- `/usage` hiện thanh %, giờ hồi lại của từng cửa sổ (5 giờ, tuần) và token đã dùng trong phiên. Số liệu gần nhất lưu ở `quota.json`.
+- Màu: xanh ≥ 50%, vàng ≥ 20%, đỏ < 20%.
+
 ## Phím tắt và cú pháp
 
 - `Esc` hoặc `Ctrl+C` khi đang trả lời: dừng. `Ctrl+C` khi đang gõ: xoá dòng; ở dòng trống bấm 2 lần để thoát.
 - `Shift+Tab`: đổi chế độ. `Ctrl+O`: mở chi tiết các bước orchestrator vừa chạy. `exit`, `quit`, `:q`, `Ctrl+D`: thoát.
-- `\` cuối dòng rồi Enter: viết tiếp dòng sau. `↑/↓`: lịch sử.
+- `\` cuối dòng rồi Enter: viết tiếp dòng sau. `↑/↓`: lịch sử (lưu giữa các lần mở). `Ctrl+R`: tìm trong lịch sử (gõ để lọc, Tab chọn, Esc thôi).
+- Gõ trong lúc model đang trả lời: chữ được giữ lại; Enter thì câu đó **xếp hàng** và tự gửi ngay sau lượt hiện tại.
+- `Ctrl+O` ở chế độ agent: xem kết quả đầy đủ của từng tool (Read, Bash…) của lượt vừa rồi.
 - `@đường/dẫn`: đính kèm file hoặc thư mục (gợi ý tên file khi gõ).
 - `!lệnh`: chạy lệnh shell trong thư mục hiện tại, kết quả được gửi kèm câu hỏi tiếp theo.
 - Mỗi phiên tự lưu vào `~/.ai-centralize/sessions/` (theo workspace). `/resume` hoặc `aic -r` để mở lại, `aic -c` để tiếp tục phiên gần nhất.
@@ -124,8 +151,14 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 | `/style ngan\|vua\|chi-tiet` | Độ dài câu trả lời (mặc định ngắn) |
 | `/ws`, `/workspace` | Workspace: tạo, đổi, đổi tên, xoá, thư mục, ghi chú, model riêng |
 | `/expand` (hoặc Ctrl+O) | Mở/thu gọn chi tiết từng bước của lượt orchestrator vừa rồi |
+| `/usage` | % hạn mức gói còn lại (5 giờ, tuần) + giờ hồi + token đã dùng |
+| `/effort low\|medium\|high\|xhigh\|max\|auto` | Mức suy nghĩ, gửi `--effort` cho claude và agy |
+| `/init` | Claude đọc dự án (chỉ đọc) và viết `AIC.md`: ghi nhớ dự án luôn gửi kèm cho mọi model |
+| `/export [file.md]` | Xuất hội thoại ra markdown |
+| `/copy` | Chép câu trả lời gần nhất vào clipboard |
+| `/doctor` | Kiểm tra claude, agy (phiên bản), hạn mức, thư mục dữ liệu, AIC.md |
 | `/update` | Cập nhật lên bản mới nhất |
-| `/status`, `/usage`, `/clear`, `/help` | |
+| `/status`, `/clear`, `/help` | |
 | `/exit` (hoặc `exit`, `quit`, `:q`, Ctrl+D) | Thoát, lưu phiên |
 
 ## Workspace
@@ -188,6 +221,8 @@ Tất cả nằm trong `~/.ai-centralize` (đổi bằng `AIC_HOME`), không b�
 | `config.json` | model, chế độ, preset orchestrator, `/style`, plugin bật/tắt, marketplace, `claudeCompat` |
 | `workspaces.json` | danh sách workspace (thư mục, ghi chú, model riêng), workspace đang dùng |
 | `sessions/*.json` | các phiên chat (kèm tóm tắt chạy) |
+| `quota.json` | % hạn mức gần nhất của Claude và agy |
+| `input-history.json` | lịch sử câu đã gõ (↑/↓, Ctrl+R) |
 | `skills/`, `commands/`, `plugins/` | skill, lệnh tuỳ chỉnh, plugin đã cài |
 | `app/` | mã nguồn do trình cài đặt quản lý (Windows: `%LOCALAPPDATA%\ai-centralize\app`) |
 

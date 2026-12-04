@@ -100,10 +100,10 @@ export class Spinner {
   }
 
   succeed(text = this.label, info = fmtSec(this.elapsed())): void {
-    this.finish(c.green("⏺"), text, info);
+    this.finish(c.green("●"), text, info);
   }
 
   fail(text = this.label, info = fmtSec(this.elapsed())): void {
-    this.finish(c.red("⏺"), text, info);
+    this.finish(c.red("●"), text, info);
   }
 }

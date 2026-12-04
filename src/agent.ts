@@ -3,7 +3,8 @@ import { findCommand, subscriptionOnlyEnv, track } from "./providers/subprocess.
 import type { Usage } from "./providers/types.js";
 import { MarkdownStream } from "./markdown.js";
 import { Spinner } from "./spinner.js";
-import { c, fmtNum, fmtSec, out } from "./ui.js";
+import { noteClaudeRateLimit } from "./quota.js";
+import { c, cols, fit, fmtNum, fmtSec, isTTY, out, stripAnsi } from "./ui.js";
 
 /**
  * Chế độ agent: Claude Code (`claude -p`, gói Claude Pro) đọc file, sửa code, chạy lệnh
@@ -33,6 +34,7 @@ export interface AgentTurnOptions {
   signal?: AbortSignal;
   /** Thêm vào system prompt (phong cách trả lời, danh sách skill). */
   system?: string;
+  effort?: string;
   /** In dòng thời gian/token cuối lượt. */
   stats?: boolean;
   /** Hỏi người dùng có cho phép không (hiện hộp chọn). */
@@ -46,7 +48,25 @@ export interface AgentTurnResult {
   apiMs?: number;
   wallMs: number;
   tools: number;
+  /** Từng thao tác (tiêu đề + kết quả đầy đủ) để xem bằng Ctrl+O. */
+  log: { title: string; meta?: string; body: string }[];
 }
+
+/** Tool chỉ đọc/chạy lệnh: gộp thành một dòng "Đọc 3 file · chạy 2 lệnh · 1 lỗi" như Claude Code. */
+const GROUPABLE: Record<string, string> = {
+  Read: "read", Glob: "search", Grep: "search", LS: "search", Bash: "run", WebSearch: "web", WebFetch: "web",
+};
+const GROUP_WORDS: Record<string, (n: number) => string> = {
+  read: (n) => `Đọc ${n} file`,
+  search: (n) => `Tìm ${n} lần`,
+  run: (n) => `Chạy ${n} lệnh shell`,
+  web: (n) => `Tra web ${n} lần`,
+};
+
+const plainText = (content: any): string =>
+  typeof content === "string"
+    ? content
+    : Array.isArray(content) ? content.map((b: any) => (b?.type === "text" ? b.text : "")).join("\n") : "";
 
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 
@@ -126,6 +146,7 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
   ];
   if (!process.env.AIC_CLAUDE_FULL) args.push("--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands");
   if (o.resume) args.push("--resume", o.resume);
+  if (o.effort) args.push("--effort", o.effort);
 
   const child = track(spawn(bin, args, { cwd: o.cwd, env: subscriptionOnlyEnv(), stdio: ["pipe", "pipe", "pipe"] }));
   const send = (obj: unknown) => {
@@ -144,7 +165,19 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
   let apiMs: number | undefined;
   let errorMsg: string | undefined;
   let stderr = "";
-  const pendingTools = new Map<string, string>();
+  const pendingTools = new Map<string, { name: string; title: string }>();
+  const log: AgentTurnResult["log"] = [];
+  /** Dòng gộp đang hiện (null khi đã có chữ khác in sau nó). */
+  let group: { counts: Record<string, number>; failed: number; last: string; rows: number; ids: Set<string> } | null = null;
+  const drawGroup = () => {
+    if (!group) return;
+    const g = group;
+    const parts = Object.entries(g.counts).map(([k, n]) => GROUP_WORDS[k]!(n));
+    const head = `${g.failed ? c.red("●") : c.green("●")} ${parts.join(" · ")}${g.failed ? " · " + c.red(`${g.failed} lỗi`) : ""}`;
+    const lines = [fit(head, cols() - 1), c.gray(fit(`  ⎿ ${g.last}`, cols() - 1))];
+    out((g.rows ? `\x1b[${g.rows}A\r\x1b[J` : "") + lines.join("\n") + "\n");
+    g.rows = lines.length;
+  };
 
   const spin = (label = "Đang làm") => {
     if (!sp) sp = new Spinner(label, o.model).start();
@@ -162,7 +195,8 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
   const pushText = (d: string) => {
     if (!md) {
       stopSpin();
-      md = new MarkdownStream("  ", c.orange("⏺") + " ");
+      group = null;
+      md = new MarkdownStream("  ", "●" + " ");
     }
     md.push(d);
     msgText += d;
@@ -176,6 +210,7 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
     else {
       stopSpin();
       endText();
+      group = null;
       decision = await o.ask(tool, input);
     }
     if (decision === "always") o.alwaysAllow.add(tool);
@@ -200,6 +235,9 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
     }
     if (ev.session_id) sessionId = ev.session_id;
     switch (ev.type) {
+      case "rate_limit_event":
+        noteClaudeRateLimit(ev.rate_limit_info);
+        break;
       case "control_request":
         if (ev.request?.subtype === "can_use_tool") void handlePermission(ev.request_id, ev.request);
         else send({ type: "control_response", response: { subtype: "success", request_id: ev.request_id, response: {} } });
@@ -222,8 +260,19 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
             endText();
             stopSpin();
             tools++;
-            pendingTools.set(b.id, b.name);
-            out(`${c.green("⏺")} ${toolTitle(b.name, b.input, o.cwd)}\n`);
+            const title = toolTitle(b.name, b.input, o.cwd);
+            pendingTools.set(b.id, { name: b.name, title });
+            const kind = GROUPABLE[b.name];
+            if (kind && isTTY) {
+              group ??= { counts: {}, failed: 0, last: "", rows: 0, ids: new Set() };
+              group.counts[kind] = (group.counts[kind] ?? 0) + 1;
+              group.last = stripAnsi(title);
+              group.ids.add(b.id);
+              drawGroup();
+            } else {
+              group = null;
+              out(`${c.green("●")} ${title}\n`);
+            }
             spin(`Đang chạy ${b.name}`);
           }
         }
@@ -237,7 +286,17 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
           for (const b of content) {
             if (b.type !== "tool_result") continue;
             stopSpin();
-            out(resultSummary(b.content, Boolean(b.is_error)) + "\n");
+            const t = pendingTools.get(b.tool_use_id);
+            const body = plainText(b.content).trim();
+            log.push({
+              title: stripAnsi(t?.title ?? "Tool"),
+              meta: b.is_error ? "lỗi" : undefined,
+              body: body ? "```\n" + (body.length > 20000 ? body.slice(0, 20000) + "\n…" : body) + "\n```" : "(không có kết quả)",
+            });
+            if (group?.ids.has(b.tool_use_id)) {
+              if (b.is_error) group.failed++;
+              drawGroup();
+            } else out(resultSummary(b.content, Boolean(b.is_error)) + "\n");
             pendingTools.delete(b.tool_use_id);
             spin();
           }
@@ -303,5 +362,5 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
         `  ⎿ ${o.model} · ${fmtSec(wallMs)} · ${tools} thao tác · in ${fmtNum(usage.inputTokens)} · out ${fmtNum(usage.outputTokens)}\n`,
       ),
     );
-  return { text: finalText, sessionId, usage, apiMs, wallMs, tools };
+  return { text: finalText, sessionId, usage, apiMs, wallMs, tools, log };
 }

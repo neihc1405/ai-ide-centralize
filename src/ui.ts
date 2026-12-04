@@ -22,7 +22,7 @@ export const out = (s: string) => process.stdout.write(s);
 /** Bỏ mã màu ANSI. */
 export const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
 
-// Ký hiệu trong khối 2300–27FF hiển thị dạng emoji (rộng 2); các ký hiệu khác như ✻ ⏺ ⎿ rộng 1.
+// Ký hiệu trong khối 2300–27FF hiển thị dạng emoji (rộng 2); các ký hiệu khác như ✻ ● ⎿ rộng 1.
 const WIDE_SYMBOLS = new Set<number>([
   0x231a, 0x231b, 0x23e9, 0x23ea, 0x23eb, 0x23ec, 0x23f0, 0x23f3, 0x25fd, 0x25fe, 0x2614, 0x2615,
   ...Array.from({ length: 12 }, (_, i) => 0x2648 + i),
@@ -136,4 +136,35 @@ export function wrapText(s: string, w: number): string[] {
   }
   if (cur || !lines.length) lines.push(cur.replace(/ +$/, ""));
   return lines;
+}
+
+/** Câu người dùng vừa gửi: dải nền xám nhạt "❯ …" kín bề ngang, như Claude Code. */
+export function promptBar(text: string): string {
+  const w = cols();
+  const rows: string[] = [];
+  text.split("\n").forEach((line, li) => {
+    let rest = line;
+    let first = true;
+    do {
+      const prefix = li === 0 && first ? "❯ " : "  ";
+      const [a, b] = splitWidth(rest, w - 3);
+      rows.push(prefix + a);
+      rest = b;
+      first = false;
+    } while (rest);
+  });
+  if (!enabled) return rows.join("\n");
+  return rows.map((r) => `\x1b[48;5;237m\x1b[38;5;252m${r}${" ".repeat(Math.max(0, w - displayWidth(r)))}\x1b[0m`).join("\n");
+}
+
+/** "12:10 SA" kiểu đồng hồ ngắn. */
+export const clock = (d = new Date()) => d.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
+
+const DONE_VERBS = ["Đã nghĩ", "Đã nghiền ngẫm", "Đã cân nhắc", "Đã xử lý", "Đã ủ ý", "Đã mài giũa", "Đã xâu chuỗi", "Đã động não"];
+
+/** Dòng cuối lượt: "✻ Đã nghĩ 4.2s · xong lúc 12:10". */
+export function turnFooter(ms: number, extra = ""): string {
+  const verb = DONE_VERBS[Math.floor(Math.random() * DONE_VERBS.length)]!;
+  const s = ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))}s` : `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
+  return c.gray(`✻ ${verb} ${s} · xong lúc ${clock()}${extra ? " · " + extra : ""}`);
 }

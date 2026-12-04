@@ -56,7 +56,12 @@ export interface Config {
   marketplaces: Record<string, string>;
   /** Dùng lại skill, lệnh, plugin, marketplace đã có trong Claude Code (~/.claude, .claude/). */
   claudeCompat: boolean;
+  /** Mức suy nghĩ gửi cho claude/agy (--effort); trống = mặc định của CLI. */
+  effort?: Effort;
 }
+
+export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+export const EFFORTS: Effort[] = ["low", "medium", "high", "xhigh", "max"];
 
 export type Style = "ngan" | "vua" | "chi-tiet";
 export const STYLE_PROMPT: Record<Style, string> = {

@@ -1,5 +1,5 @@
 import * as readline from "node:readline/promises";
-import { c, cols, fit } from "./ui.js";
+import { c, cols, displayWidth, fit, promptBar, stripAnsi } from "./ui.js";
 
 export interface Suggestion {
   /** Toàn bộ dòng sẽ được điền khi chọn, ví dụ "/model claude:haiku". */
@@ -13,77 +13,104 @@ export interface LineInputOptions {
   prompt: string;
   history: string[];
   suggest: (line: string) => Suggestion[];
-  /** Dòng gợi ý khi chưa gõ gì. */
-  emptyHint?: string;
-  /** Dòng trạng thái dưới ô nhập (chế độ, model, ngữ cảnh). */
+  /** Chữ mờ trong ô nhập khi chưa gõ gì. */
+  placeholder?: string;
+  /** Các dòng trạng thái dưới ô nhập (chế độ, model, hạn mức); "\n" để tách dòng. */
   status?: () => string;
   /** Shift+Tab khi không có gợi ý: đổi chế độ. */
   onShiftTab?: () => void;
-  /** Chữ điền sẵn (giữ lại dòng đang gõ sau khi mở Ctrl+O). */
+  /** Chữ điền sẵn (giữ lại dòng đang gõ sau khi mở Ctrl+O, hoặc chữ gõ trước khi model trả lời xong). */
   prefill?: string;
+  /** Sau khi Enter: thay ô nhập bằng dải "❯ câu hỏi" (mặc định có). */
+  echo?: boolean;
 }
 
-/** Kết quả đọc dòng: chữ, hoặc tín hiệu Ctrl+C / Ctrl+D. */
+/** Kết quả đọc dòng: chữ, hoặc tín hiệu Ctrl+C / Ctrl+D / Ctrl+O. */
 export type LineResult = string | { signal: "interrupt" | "eof" | "expand"; line?: string };
 
 const MAX_SHOWN = 8;
 
 /**
- * Đọc một dòng với gợi ý hiện ngay bên dưới khi gõ (giống Claude Code):
- *  - gõ "/" để thấy danh sách lệnh, gõ tiếp để lọc
- *  - Tab: điền gợi ý đang chọn; Tab tiếp để chuyển sang gợi ý kế
- *  - ↑/↓: lịch sử (như shell)
- * Trả về null nếu người dùng bấm Ctrl+C hoặc Ctrl+D.
+ * Ô nhập kiểu Claude Code:
+ *   ────────────────
+ *   ❯ chữ đang gõ (chữ mờ gợi ý khi trống)
+ *   ────────────────
+ *   ⏵⏵ chế độ · model (shift+tab đổi)
+ *   trạng thái phụ · hạn mức
+ *   gợi ý lệnh…
+ *  - gõ "/" để thấy danh sách lệnh, Tab để điền / chuyển gợi ý
+ *  - ↑/↓: lịch sử · Ctrl+R: tìm trong lịch sử (gõ để lọc, Tab để chọn)
  */
 export async function readLine(o: LineInputOptions): Promise<LineResult> {
   const stdin = process.stdin;
   const stdout = process.stdout;
+  const W = () => cols();
+  stdout.write(c.gray("─".repeat(W())) + "\n");
   const rl = readline.createInterface({
     input: stdin,
     output: stdout,
     terminal: true,
     history: o.history.slice(),
-    historySize: 200,
+    historySize: 500,
     completer: (line: string): [string[], string] => [[], line], // Tab do mình tự xử lý
   });
 
-  let drawn = 0;
   let closed = false;
   let tabBase: string | null = null;
   let tabIdx = -1;
+  let placeholderShown = false;
+  let histMode = false;
+
+  const histSuggest = (q: string): Suggestion[] => {
+    const ql = q.toLowerCase();
+    const seen = new Set<string>();
+    return o.history
+      .filter((h) => (!ql || h.toLowerCase().includes(ql)) && !seen.has(h) && Boolean(seen.add(h)))
+      .map((h) => ({ value: h, label: h.replace(/\s+/g, " ") }));
+  };
+  const source = (l: string) => (histMode ? histSuggest(l) : o.suggest(l));
 
   const render = (sel = -1) => {
     if (closed) return;
     const line = rl.line ?? "";
     const base = tabBase ?? line;
-    const list = o.suggest(base).slice(0, 50);
-    const lines: string[] = [c.gray("─".repeat(cols()))];
-    if (o.status) lines.push(fit(o.status(), cols() - 1));
-    if (!line && o.emptyHint) lines.push(c.dim(fit(o.emptyHint, cols() - 1)));
-    else if (list.length) {
+    const list = source(base).slice(0, 50);
+    const w = W() - 1;
+    const lines: string[] = [c.gray("─".repeat(W()))];
+    if (o.status) for (const s of o.status().split("\n")) lines.push(fit(s, w));
+    if (histMode) lines.push(c.orange(fit(`  ctrl+r tìm lịch sử: "${base}" · Tab chọn · Esc thôi`, w)));
+    if (list.length && (line || histMode)) {
       const start = Math.max(0, Math.min(sel, list.length - MAX_SHOWN));
       for (let i = start; i < Math.min(list.length, start + MAX_SHOWN); i++) {
         const s = list[i]!;
-        const label = (s.label ?? s.value).padEnd(28);
+        const label = histMode ? fit(s.label ?? s.value, w - 4) : (s.label ?? s.value).padEnd(28);
         const desc = s.desc ? c.dim(s.desc) : "";
-        lines.push(fit(i === sel ? c.cyan(`> ${label}`) + " " + desc : `  ${label} ${desc}`, cols() - 1));
+        lines.push(fit(i === sel ? c.cyan(`❯ ${label}`) + " " + desc : `  ${label} ${desc}`, w));
       }
       if (list.length > MAX_SHOWN) lines.push(c.dim(`  … ${list.length} gợi ý · Tab để chọn`));
-      else if (sel < 0) lines.push(c.dim("  Tab để điền"));
+      else if (sel < 0 && !histMode) lines.push(c.dim("  Tab để điền"));
     }
-    if (lines.length === 0 && drawn === 0) return;
-    const k = Math.max(lines.length, 1);
+    const k = lines.length;
     const col = rl.getCursorPos().cols;
     let s = "\n".repeat(k) + `\x1b[${k}A` + `\x1b[${col + 1}G` + "\x1b7"; // đủ chỗ phía dưới, lưu con trỏ
+    if (!line && o.placeholder && !histMode) {
+      // về chỗ gõ rồi lưu lại lần nữa (một số terminal coi lưu/khôi phục là ngăn xếp)
+      s += c.dim(fit(o.placeholder, Math.max(4, W() - col - 2))) + "\x1b8\x1b7";
+      placeholderShown = true;
+    } else if (placeholderShown) {
+      s += "\x1b[K"; // xoá chữ mờ còn sót sau ký tự vừa gõ
+      placeholderShown = false;
+    }
     s += "\x1b[1B\r\x1b[J"; // xuống dòng dưới, xoá phần cũ
     s += lines.join("\r\n");
     s += "\x1b8"; // về lại chỗ đang gõ
     stdout.write(s);
-    drawn = lines.length;
   };
 
   let saved = "";
+  let signal: "interrupt" | "eof" | "expand" | null = null;
   const onKey = (_str: string | undefined, key: { name?: string; ctrl?: boolean; shift?: boolean } = {}) => {
+    if (closed) return;
     if (key.name === "return" || key.name === "enter") return;
     if (key.ctrl && key.name === "o") {
       // Ctrl+O: mở chi tiết lượt vừa rồi, giữ lại chữ đang gõ
@@ -92,9 +119,21 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
       rl.close();
       return;
     }
+    if (key.ctrl && key.name === "r") {
+      histMode = true;
+      tabBase = null;
+      tabIdx = -1;
+      return render();
+    }
+    if (key.name === "escape" && histMode) {
+      histMode = false;
+      tabBase = null;
+      tabIdx = -1;
+      return render();
+    }
     if (key.name === "tab") {
       if (tabBase === null) tabBase = rl.line ?? "";
-      const list = o.suggest(tabBase);
+      const list = source(tabBase);
       if (list.length === 0) {
         tabBase = null;
         if (key.shift) o.onShiftTab?.();
@@ -112,10 +151,10 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
     render();
   };
 
-  let signal: "interrupt" | "eof" | "expand" | null = null;
   rl.on("SIGINT", () => {
-    if (rl.line) {
+    if (rl.line || histMode) {
       // Ctrl+C khi đang gõ: xoá dòng, giống shell
+      histMode = false;
       rl.write(null, { ctrl: true, name: "e" });
       rl.write(null, { ctrl: true, name: "u" });
       render();
@@ -131,22 +170,50 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
   const listener = (str: string, key: any) => setImmediate(() => onKey(str, key));
   stdin.on("keypress", listener);
 
+  const promptW = displayWidth(stripAnsi(o.prompt));
+  let typed = "";
+  let cursorAt = 0;
+  /** Xoá cả ô nhập (vạch trên, dòng nhập, phần dưới); con trỏ về đầu vạch trên. */
+  const clearBox = (submitted: string | null) => {
+    if (!stdout.isTTY) return;
+    const rows = Math.max(1, Math.ceil((promptW + displayWidth(submitted ?? typed)) / W()));
+    // Enter: readline đã xuống dòng → con trỏ ở dưới dòng nhập; đóng (Ctrl+C/D/O): con trỏ vẫn trên dòng nhập.
+    const up = submitted !== null ? rows + 1 : 1 + Math.floor((promptW + cursorAt) / W());
+    stdout.write(`\r\x1b[${up}A\x1b[J`);
+  };
+  // nhớ chữ/vị trí con trỏ trước khi readline xoá khi đóng
+  const track = () => {
+    typed = rl.line ?? "";
+    cursorAt = rl.getCursorPos().cols + rl.getCursorPos().rows * W() - promptW;
+  };
+  stdin.on("keypress", track);
+
+  let result: LineResult = { signal: "eof" };
   try {
     const p = rl.question(o.prompt);
     p.catch(() => {});
     const closedP = new Promise<null>((r) => rl.once("close", () => r(null)));
     if (o.prefill) rl.write(o.prefill);
+    track();
     setImmediate(() => render());
     const line = await Promise.race([p, closedP]);
     closed = true;
-    if (line === null) return signal === "expand" ? { signal, line: saved } : { signal: signal ?? "eof" };
-    return line;
+    stdout.write("\r\x1b[J");
+    if (line === null) {
+      clearBox(null);
+      result = signal === "expand" ? { signal, line: saved } : { signal: signal ?? "eof" };
+    } else {
+      clearBox(line);
+      if (o.echo !== false && line.trim()) stdout.write(promptBar(line) + "\n");
+      result = line;
+    }
   } catch {
-    return { signal: signal ?? "eof" };
+    result = { signal: signal ?? "eof" };
   } finally {
     closed = true;
     stdin.off("keypress", listener);
+    stdin.off("keypress", track);
     rl.close();
-    stdout.write("\r\x1b[J"); // xoá phần gợi ý còn sót
   }
+  return result;
 }

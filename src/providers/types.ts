@@ -15,7 +15,7 @@ export interface Usage {
 /** Quyền dùng tool của model: chỉ chat, được đọc file, hoặc được sửa file (trong thư mục đang đứng). */
 export type ToolsMode = "off" | "read" | "edit";
 
-/** Một lần model gọi tool, để hiện kiểu Claude Code: ⏺ Read(src/cli.ts) ⎿ Đọc 120 dòng. */
+/** Một lần model gọi tool, để hiện kiểu Claude Code: ● Read(src/cli.ts) ⎿ Đọc 120 dòng. */
 export interface ToolEvent {
   id: string;
   name: string;
@@ -42,6 +42,8 @@ export interface ChatRequest {
   /** Thư mục làm việc khi có tool (thường là thư mục bạn đang đứng). */
   cwd?: string;
   onTool?: (e: ToolEvent) => void;
+  /** Mức suy nghĩ (--effort của claude/agy). */
+  effort?: string;
 }
 
 export interface ChatResult {

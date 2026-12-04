@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { c, cols, displayWidth, fit } from "./ui.js";
+import { c, cols, fit } from "./ui.js";
 
 /** Phiên bản lấy từ package.json (một nguồn duy nhất, aic update so sánh với bản trên GitHub). */
 export const VERSION: string = (() => {
@@ -11,19 +11,15 @@ export const VERSION: string = (() => {
   }
 })();
 
-/** Màn chào có khung: tên, phiên bản, thư mục, model, trạng thái đăng nhập. */
+/** Logo pixel nhỏ (một "trung tâm" nối nhiều model). */
+const LOGO = [" ▗▆▆▖ ", "▐█▘▝█▌", " ▝▀▀▘ "];
+
+/** Đầu trang gọn như Claude Code: logo bên trái, 3 dòng bên phải (tên + phiên bản, model, thư mục). */
 export function banner(lines: string[]): string {
-  const width = Math.min(cols() - 2, 78);
-  const inner = width - 4;
-  const pad = (s: string) => {
-    s = fit(s, inner);
-    const w = displayWidth(s);
-    return s + " ".repeat(Math.max(0, inner - w));
-  };
-  const out = [c.orange("╭" + "─".repeat(width - 2) + "╮")];
-  for (const l of lines) out.push(c.orange("│") + " " + pad(l) + " " + c.orange("│"));
-  out.push(c.orange("╰" + "─".repeat(width - 2) + "╯"));
-  return out.join("\n");
+  const w = cols() - 9;
+  return LOGO.map((l, i) => `${c.orange(l)}  ${fit(lines[i] ?? "", w)}`)
+    .concat(lines.slice(3).map((l) => " ".repeat(8) + fit(l, w)))
+    .join("\n");
 }
 
 export const shortPath = (p: string) => (p.startsWith(homedir()) ? "~" + p.slice(homedir().length) : p);
