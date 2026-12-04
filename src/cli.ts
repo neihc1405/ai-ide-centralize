@@ -17,7 +17,14 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import * as rlp from "node:readline/promises";
-import { runOrchestrated, stepLabel, type Phase, type Plan } from "./orchestrator.js";
+import { parseReview, REVIEW_SYSTEM, reviewLine, reviewMarkdown, runOrchestrated, stepLabel, type Phase, type Plan } from "./orchestrator.js";
+
+/** Câu hỏi ngắn, không phải việc viết/sửa/thiết kế: bỏ bước lập kế hoạch (đỡ 1 lượt model mạnh). */
+function isSimpleTask(task: string): boolean {
+  const t = task.trim();
+  if (t.length > 90 || t.includes("\n") || t.includes("```")) return false;
+  return !/(viết|tạo|code|script|hàm|class|so sánh|phân tích|thiết kế|kế hoạch|refactor|sửa|tối ưu|triển khai|deploy|các bước|hướng dẫn|giải thích chi tiết|write|build|implement|design|compare|fix)/i.test(t);
+}
 import { MarkdownStream, renderMarkdown } from "./markdown.js";
 import { Spinner } from "./spinner.js";
 import { Tracer } from "./trace.js";
@@ -52,7 +59,8 @@ const COMMANDS: { name: string; args?: string; desc: string }[] = [
   { name: "/executor", args: "[provider:model]", desc: "Chọn model thực thi (rẻ hơn)" },
   { name: "/mode", args: "[chat|orch|agent]", desc: "Chat thường, orchestrator hay agent" },
   { name: "/permissions", args: "[ask|edit]", desc: "Quyền agent: chỉ đọc (hỏi khi sửa) hay tự sửa file" },
-  { name: "/review", args: "on|off", desc: "Planner duyệt lại câu trả lời cuối" },
+  { name: "/review", args: "on|off|auto", desc: "Duyệt kết quả: orchestrator duyệt + sửa vòng lặp; chat tự soát (auto: khi có code/dài)" },
+  { name: "/rounds", args: "<0-5>", desc: "Số lần sửa tối đa khi người duyệt chấm chưa đạt (mặc định 2)" },
   { name: "/steps", args: "<số>", desc: "Số bước tối đa planner được chia" },
   { name: "/notes", args: "<chỉ dẫn>", desc: "Chỉ dẫn thêm cho planner (trống để xoá)" },
   { name: "/models", args: "[claude|agy]", desc: "Liệt kê model" },
@@ -350,6 +358,7 @@ class App {
       apiMs: res.apiMs,
       inputTokens: res.usage.inputTokens,
       outputTokens: res.usage.outputTokens,
+      cachedTokens: res.usage.cachedTokens,
       chars: res.text.length,
     });
     if (res.sessionId) this.session.agentSessionId = res.sessionId;
@@ -450,7 +459,7 @@ class App {
     const pct = Math.min(1, t / limit);
     const bar = "█".repeat(Math.round(pct * 30)).padEnd(30, "░");
     return `Ngữ cảnh: ${c.orange(bar)} ~${fmtNum(t)} token (${this.history.length} tin)\n` +
-      c.gray(`  Mỗi lượt gửi lại toàn bộ ngữ cảnh. agy còn tự nạp thêm ~20k token. Gõ /compact để tóm tắt.`);
+      c.gray(`  Mỗi lượt gửi lại toàn bộ ngữ cảnh. agy tự nạp thêm ~17k token (phần lớn được cache). Gõ /compact để tóm tắt.`);
   }
   modelCache: string[] = [];
   tracer = new Tracer();
@@ -508,6 +517,7 @@ class App {
       apiMs: res.apiMs,
       inputTokens: res.usage.inputTokens,
       outputTokens: res.usage.outputTokens,
+      cachedTokens: res.usage.cachedTokens,
       chars,
     });
     const tokens = `in ${fmtNum(res.usage.inputTokens)} · out ${fmtNum(res.usage.outputTokens)}`;
@@ -532,16 +542,16 @@ class App {
   }
 
   /** Thu khối tiến trình orchestrator về một dòng. */
-  collapseBlock(): void {
+  collapseBlock(note?: string): void {
     const b = this.block;
     if (!b) return;
     this.block = undefined;
     const steps = b.items.filter((i) => i.key.startsWith("step:")).length;
-    const failed = b.items.some((i) => i.state === "fail");
+    const failed = b.items.some((i) => i.state === "fail" && !i.key.startsWith("review:"));
     b.finish(
       failed
         ? undefined
-        : `${c.green("●")} ${c.bold("Orchestrator")} ${c.gray(`· kế hoạch ${steps} bước · ${fmtSec(Date.now() - b.t0)} · ctrl+o xem từng bước`)}`,
+        : `${c.green("●")} ${c.bold("Orchestrator")} ${c.gray(`· ${note ?? `kế hoạch ${steps} bước`} · ${fmtSec(Date.now() - b.t0)} · ctrl+o xem từng bước`)}`,
     );
     out("\n");
   }
@@ -652,6 +662,7 @@ class App {
       case "/permissions":
         return opts([["ask", "hỏi trước khi sửa"], ["edit", "tự sửa file, chạy lệnh vẫn hỏi"]]);
       case "/review":
+        return opts([["on", "luôn duyệt"], ["auto", "chat chỉ soát khi có code/dài"], ["off", "tắt"]]);
       case "/verbose":
         return opts([["on", "bật"], ["off", "tắt"]]);
       case "/models":
@@ -775,12 +786,54 @@ class App {
         messages: h.messages,
         signal: this.abort?.signal,
       });
-      this.history.push({ role: "assistant", content: res.text });
+      const final = await this.selfCheck(input, res.text, r, h.messages);
+      this.history.push({ role: "assistant", content: final });
       this.afterTurn(label);
     } catch (e) {
       this.history.pop(); // bỏ câu hỏi lỗi để lịch sử luân phiên user/assistant
       throw e;
     }
+  }
+
+  /**
+   * Chat: tự soát câu trả lời bằng model nhỏ (claude:haiku). Chỉ viết lại khi người soát thấy lỗi thật.
+   * auto: chỉ soát khi có code hoặc trả lời dài; on: luôn soát; off: không.
+   */
+  async selfCheck(question: string, answer: string, ref: ModelRef, messages: ChatMessage[]): Promise<string> {
+    const mode = this.cfg.chatReview;
+    if (mode === "off" || !answer.trim()) return answer;
+    if (mode === "auto" && !(/```/.test(answer) || answer.length > 1500)) return answer;
+    const checker = this.cheapRef();
+    const t0 = Date.now();
+    const rev = await this.runModel({ kind: "review", label: "Tự soát câu trả lời", spin: "Đang tự soát", final: false }, checker, {
+      model: checker.model,
+      system: REVIEW_SYSTEM,
+      messages: [{ role: "user", content: `Yêu cầu của người dùng:\n${question}\n\nCâu trả lời cần duyệt:\n${answer.slice(0, 24000)}` }],
+      maxTokens: 1024,
+      effort: "low", // chỉ chấm điểm: không cần suy nghĩ dài
+      signal: this.abort?.signal,
+    });
+    const r = parseReview(rev.text);
+    const who = formatRef(checker).replace(/^(claude|agy):/, "");
+    if (r.pass || r.skipped || !r.issues.length) {
+      out(c.gray(`  ⎿ Đã tự soát (${who}): ${reviewLine(r)} · ${fmtSec(Date.now() - t0)}\n`));
+      return answer;
+    }
+    out(c.yellow(`  ⎿ Tự soát (${who}): ${reviewLine(r)}`) + c.gray(` · ${r.issues.slice(0, 3).join("; ")}\n`));
+    const fixed = await this.runModel({ kind: "fix", label: "Bản đã sửa", final: true }, ref, {
+      model: ref.model,
+      system: [SYSTEM_PROMPT, STYLE_PROMPT[this.cfg.style], this.wsNotes()].filter(Boolean).join("\n"),
+      messages: [
+        ...messages,
+        { role: "assistant", content: answer },
+        {
+          role: "user",
+          content: `Người duyệt thấy câu trả lời trên có vấn đề:\n${r.issues.map((i) => "- " + i).join("\n")}\n${r.fix ? "Cách sửa: " + r.fix + "\n" : ""}Hãy viết lại bản hoàn chỉnh đã sửa (không nhắc đến việc duyệt).`,
+        },
+      ],
+      signal: this.abort?.signal,
+    });
+    return fixed.text.trim() || answer;
   }
 
   async orchestrate(task: string): Promise<void> {
@@ -814,20 +867,30 @@ class App {
       this.lastRun = { title: `Orchestrator · ${task.replace(/\s+/g, " ").slice(0, 60)}`, sections };
     };
     let res;
+    let planN = 0;
     try {
       res = await runOrchestrated(task, ctx, {
         planner,
         executor,
         run: (phase, ref, req) => this.runModel(phase, ref, req),
         review: this.cfg.review,
+        rounds: this.cfg.reviewRounds,
+        skipPlan: isSimpleTask(task),
         maxSteps: this.cfg.maxSteps,
         plannerNotes: this.cfg.plannerNotes,
         context: [STYLE_PROMPT[this.cfg.style], this.wsNotes(), switched ? HANDOFF_NOTE : ""].filter(Boolean).join("\n"),
         signal: this.abort?.signal,
         onPlan: (p) => {
+          planN++;
+          if (!plan) this.block?.set("plan", { state: "done", meta: isSimpleTask(task) ? "việc đơn giản, bỏ qua" : undefined });
           plan = p;
-          for (const st of p.steps) this.block?.add(`step:${st.id}`, stepLabel(st, p.steps.length));
-          if (p.steps.length > 2) this.block?.add("synth", "Tổng hợp câu trả lời");
+          const tag = planN === 1 ? "" : `#${planN - 1}`;
+          for (const st of p.steps) this.block?.add(`step${tag}:${st.id}`, stepLabel(st, p.steps.length));
+        },
+        onReview: (key, _round, r) => {
+          this.block?.set(key, { state: r.pass ? "done" : "fail", meta: reviewLine(r) });
+          const log = this.runLog[this.runLog.length - 1];
+          if (log) log.body = reviewMarkdown(r);
         },
       });
     } catch (e) {
@@ -836,20 +899,23 @@ class App {
       saveRun();
       throw e;
     }
-    this.collapseBlock();
-    if (!this.streamedFinal && res.review !== "edited") renderMarkdown(res.answer, "  ", "●" + " ");
-    if (res.review === "edited") {
-      out(`${"●"} ${c.bold("Planner đã chỉnh lại câu trả lời")}\n`);
-      renderMarkdown(res.answer, "  ");
-    }
+    const done = res.reviews.filter((r) => !r.skipped);
+    const last = done[done.length - 1];
+    const note = !this.cfg.review
+      ? "không duyệt"
+      : !last
+        ? "ngắn, không cần duyệt"
+        : last.pass
+          ? `${res.fixes ? `sửa ${res.fixes} lần → ` : ""}đạt ${last.score}/10`
+          : `sau ${res.fixes} lần sửa vẫn chưa đạt (tốt nhất ${Math.max(...done.map((r) => r.score))}/10)`;
+    this.collapseBlock(`kế hoạch ${plan?.steps.length ?? 1} bước · ${note}`);
+    if (!this.streamedFinal) renderMarkdown(res.answer, "  ", "● ");
+    if (last && !last.pass && last.issues.length)
+      out(c.yellow(`  ⎿ Người duyệt còn lưu ý: ${last.issues.slice(0, 2).join("; ")}\n`));
     saveRun(res.answer);
     this.history.push({ role: "user", content: task }, { role: "assistant", content: res.answer });
     this.afterTurn(label);
-    const tail = [
-      res.review === "ok" ? "✓ planner đã duyệt" : "",
-      this.cfg.verbose ? `tổng ${fmtSec(this.tracer.totalMs())}` : "",
-    ].filter(Boolean);
-    if (tail.length) out(c.gray(`  ⎿ ${tail.join(" · ")}\n`));
+    if (this.cfg.verbose) out(c.gray(`  ⎿ tổng ${fmtSec(this.tracer.totalMs())}\n`));
   }
 
   applyPreset(name: string): string {
@@ -1730,12 +1796,31 @@ class App {
         if (!arg) out((await this.orchestratorMenu("")) + "\n");
         else await this.withAbort(() => this.orchestrate(arg));
         break;
-      case "review":
-        this.cfg.review = arg === "on";
-        this.cfg.preset = undefined;
-        this.saveCfg();
-        out(`Review → ${this.cfg.review ? "bật" : "tắt"}\n`);
+      case "review": {
+        if (arg === "on" || arg === "off" || arg === "auto") {
+          this.cfg.review = arg !== "off";
+          this.cfg.chatReview = arg;
+          this.cfg.preset = undefined;
+          this.saveCfg();
+        } else if (arg) {
+          out(c.yellow("Dùng /review on | off | auto\n"));
+          break;
+        }
+        out(
+          `Duyệt kết quả: orchestrator ${c.bold(this.cfg.review ? `bật (sửa tối đa ${this.cfg.reviewRounds} lần)` : "tắt")} · ` +
+            `chat ${c.bold(this.cfg.chatReview)}${this.cfg.chatReview === "auto" ? c.gray(" (chỉ soát khi có code hoặc trả lời dài)") : ""}\n`,
+        );
         break;
+      }
+      case "rounds": {
+        const n = parseInt(arg, 10);
+        if (n >= 0 && n <= 5) {
+          this.cfg.reviewRounds = n;
+          this.saveCfg();
+          out(`Số lần sửa tối đa khi chưa đạt → ${n}\n`);
+        } else out(c.yellow(`Dùng /rounds <0-5> (đang là ${this.cfg.reviewRounds})\n`));
+        break;
+      }
       case "status":
         out(this.status() + "\n");
         break;

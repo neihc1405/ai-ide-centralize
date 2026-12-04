@@ -1,4 +1,4 @@
-# ai-centralize (v0.7)
+# ai-centralize (v0.8)
 
 CLI chat trong terminal kiểu Claude Code, chọn được model của **Claude** và **Gemini** (dùng hạn mức gói Pro, không API key):
 
@@ -7,6 +7,8 @@ CLI chat trong terminal kiểu Claude Code, chọn được model của **Claude
 - **Đổi model giữa chừng vẫn liền mạch**: model mới nhận tóm tắt chạy + tin gần nhất.
 - **Skill, plugin, marketplace** cùng định dạng Claude Code, chạy được với cả Gemini.
 - Giao diện kiểu Claude Code: câu hỏi hiện thành dải `❯` nền xám, câu trả lời mở đầu bằng `●`, bảng có viền đầy đủ, dòng `✻ Đã nghĩ 4s · xong lúc 12:10` cuối mỗi lượt, thao tác của agent gộp thành một dòng (`Đọc 3 file · Chạy 2 lệnh shell · 1 lỗi`), orchestrator thu gọn (Ctrl+O để xem chi tiết).
+- **Duyệt rồi mới trả kết quả**: orchestrator chấm câu trả lời (đúng, đủ, đúng trọng tâm, code chạy được); chưa đạt thì sửa và duyệt lại, tối đa 2 vòng. Chat tự soát bằng model nhỏ khi câu trả lời có code hoặc dài.
+- **Tiết kiệm token**: phần ngữ cảnh ~17k token agy tự nạp được cache (trước đây tính đủ mỗi lượt), bỏ lượt tổng hợp riêng, bỏ lập kế hoạch với câu hỏi đơn giản.
 - **% hạn mức gói còn lại** (5 giờ và tuần) của các model đang dùng, ngay dưới ô nhập và trong `/usage`, lấy từ chính `claude` và `agy`.
 - Cài/cập nhật một dòng trên macOS, Linux, Windows.
 
@@ -145,7 +147,8 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 | `/resume [all]`, `/compact`, `/context`, `/cost` | Mở lại phiên, tóm tắt hội thoại, xem ngữ cảnh, xem token |
 | `/trace`, `/verbose on\|off` | Thời gian từng giai đoạn · hiện thêm token mỗi lượt |
 | `/orch <nhiệm vụ>` | Chạy 1 nhiệm vụ bằng orchestrator |
-| `/review on\|off` | Planner duyệt lại câu trả lời cuối |
+| `/review on\|off\|auto` | Duyệt kết quả: orchestrator duyệt + sửa vòng lặp; chat tự soát (auto: khi có code/dài) |
+| `/rounds <0-5>` | Số lần sửa tối đa khi chưa đạt (mặc định 2) |
 | `/skills`, `/tên-skill [yêu cầu]` | Xem, gọi, cài, tạo skill |
 | `/plugin` | Cài/bật/tắt/cập nhật/gỡ plugin, duyệt marketplace |
 | `/style ngan\|vua\|chi-tiet` | Độ dài câu trả lời (mặc định ngắn) |
@@ -244,13 +247,28 @@ aic --planner claude:opus --executor agy:gemini-4-carbon-low --orch "..."
 ## Orchestrator hoạt động thế nào
 
 Khi chạy, mỗi bước là một dòng cập nhật tại chỗ (○ chờ · ✻ đang chạy · ✓ xong); xong thì thu gọn còn
-`⏺ Orchestrator · kế hoạch 3 bước · 19.6s · ctrl+o xem từng bước`, câu trả lời cuối hiện ngay bên dưới.
+`● Orchestrator · kế hoạch 3 bước · đạt 9/10 · 19.6s · ctrl+o xem từng bước`, câu trả lời cuối hiện ngay bên dưới.
 Ctrl+O (hoặc `/expand`) mở màn hình chi tiết: kế hoạch, kết quả từng bước, có thể mở/thu gọn từng mục (Enter, `a` = tất cả, `q` đóng).
 
-1. **Planner** (mặc định `claude:claude-opus-5-5`) nhận nhiệm vụ, trả về kế hoạch JSON 1–6 bước kèm ghi chú chung cho executor.
-2. **Executor** (mặc định `agy:gemini-4-carbon-low`) chạy lần lượt từng bước, thấy kết quả bước liền trước (nguyên văn) và các bước cũ hơn (rút gọn).
-3. Nếu nhiều bước, executor gộp thành câu trả lời cuối.
-4. Tuỳ chọn `/review on`: planner duyệt lại (tốn thêm token model mạnh).
+1. **Planner** (mặc định `claude:claude-opus-5-5`) nhận nhiệm vụ, trả về kế hoạch JSON 1–4 bước kèm ghi chú chung cho executor. Câu hỏi ngắn, đơn giản thì bỏ bước này.
+2. **Executor** (mặc định `agy:gemini-4-carbon-low`) chạy lần lượt từng bước: thấy bước liền trước đầy đủ, các bước cũ hơn rút gọn. **Bước cuối viết luôn câu trả lời hoàn chỉnh**, không cần lượt tổng hợp riêng.
+3. **Duyệt** (bật mặc định, `/review off` để tắt): planner chấm theo 4 tiêu chí (đúng, đủ, đúng trọng tâm, code chạy được) và trả JSON gồm đạt/chưa, điểm /10, vấn đề cụ thể, cách sửa.
+   - Đạt (≥ 8/10): trả kết quả.
+   - Chưa đạt: executor sửa đúng các vấn đề đó rồi duyệt lại. Nếu người duyệt thấy sai từ cách tiếp cận, planner lập lại kế hoạch.
+   - Dừng khi đạt, hết số lần sửa (`/rounds`, mặc định 2), hoặc điểm không tăng nữa; khi đó lấy bản có điểm cao nhất.
+   - Câu trả lời ngắn, không có code thì không tốn lượt duyệt.
+4. Khối tiến trình hiện từng vòng: `Duyệt lần 1 · chưa đạt 6/10 · 2 vấn đề`, `Sửa lần 1`, `Duyệt lần 2 · đạt 9/10`. Thu gọn thành `● Orchestrator · kế hoạch 2 bước · sửa 1 lần → đạt 9/10 · 31s`. Ctrl+O xem nhận xét từng lần duyệt.
+
+**Chat tự soát** (`/review on|off|auto`, mặc định `auto`): khi câu trả lời có code hoặc dài, `claude:haiku` soát lại theo cùng tiêu chí. Chỉ khi thấy lỗi thật mới viết lại, hiện dưới tiêu đề "Bản đã sửa". **Agent** được dặn tự chạy build/test/lint sẵn có sau khi sửa code và báo đã kiểm tra bằng lệnh gì.
+
+**Token đo thật** (cùng nhiệm vụ "viết script backup /var/www…", planner sonnet → executor gemini-4-carbon-low):
+
+| | Lượt gọi | Token vào tính đủ | Token cache | Ra |
+|---|---|---|---|---|
+| 0.7 (không duyệt) | 2 | 21.7k | 0 | 1.1k |
+| 0.8 (có duyệt) | 3 | 6.1k | 17k | 0.9k |
+
+agy tự nạp ~17k token ngữ cảnh mỗi lượt. Cờ `--disable-slash-commands` giúp phần này được đọc từ cache, chỉ còn ~2k token tính đủ. `/trace` và `/usage` tách riêng cột "vào" và "cache".
 
 Preset có sẵn (`/orchestrator`): `tiet-kiem`, `chat-luong`, `chi-claude`, `chi-google`, hoặc tự tạo.
 Model mạnh chỉ đọc nhiệm vụ và viết kế hoạch ngắn, phần sinh nội dung dài do model rẻ làm, nên tốn ít hạn mức của model mạnh hơn. `/usage` cho thấy token theo từng model.
@@ -287,7 +305,7 @@ Thêm nền tảng mới: viết class cài `Provider`, đăng ký trong `regist
 
 ## Giả định (cần xác nhận)
 
-- **`agy`** (đã xác nhận với bản 1.5.24): gọi `agy -p "<prompt>" --model <tên>`, đọc text thuần. Mỗi lần gọi nạp khoảng 19 nghìn token ngữ cảnh và mất khoảng 13 giây, nên số token của `agy` trong `/usage` là ước lượng (~4 ký tự/token, cộng 19k). Đổi cách gọi bằng `AIC_AGY_ARGS` nếu cần.
+- **`agy`** (đã xác nhận với bản 1.5.24): gọi `agy -p "<prompt>" --model <tên> --output-format stream-json --disable-slash-commands`. Mỗi lần gọi agy tự nạp khoảng 17 nghìn token ngữ cảnh (phần lớn đọc từ cache) và mất khoảng 12 giây; số token lấy từ event `result` của agy. Đổi cách gọi bằng `AIC_AGY_ARGS` nếu cần.
 - `claude` và `agy` được tìm trong PATH, rồi trong `~/.local/bin`, nên không cần thêm vào PATH.
 - `agy models` có cả `gemini-pro-orchestrator` (`-neon`, `-argon`) và Claude Opus/Sonnet 5.5. Dùng `/models agy` để xem.
 - Backend `cli` không giữ phiên giữa các lần gọi: lịch sử (hoặc tóm tắt chạy + tin gần nhất khi hội thoại dài) được gộp vào prompt mỗi lượt. aic gọi `claude -p` với `--setting-sources project` để bỏ hook/plugin của bạn cho nhanh (bật lại bằng `AIC_CLAUDE_FULL=1`).

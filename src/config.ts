@@ -20,10 +20,10 @@ export interface OrchPreset {
 }
 
 export const BUILTIN_PRESETS: Record<string, OrchPreset> = {
-  "tiet-kiem": { planner: "claude:sonnet", executor: "agy:gemini-4-carbon-low", review: false, maxSteps: 6 },
-  "chat-luong": { planner: "claude:opus", executor: "agy:gemini-4-neon-medium", review: true, maxSteps: 6 },
-  "chi-claude": { planner: "claude:opus", executor: "claude:haiku", review: false, maxSteps: 6 },
-  "chi-google": { planner: "agy:gemini-pro-orchestrator", executor: "agy:gemini-4-carbon-low", review: false, maxSteps: 6 },
+  "tiet-kiem": { planner: "claude:sonnet", executor: "agy:gemini-4-carbon-low", review: true, maxSteps: 4 },
+  "chat-luong": { planner: "claude:opus", executor: "agy:gemini-4-neon-medium", review: true, maxSteps: 4 },
+  "chi-claude": { planner: "claude:opus", executor: "claude:haiku", review: true, maxSteps: 4 },
+  "chi-google": { planner: "agy:gemini-pro-orchestrator", executor: "agy:gemini-4-carbon-low", review: true, maxSteps: 4 },
 };
 
 export interface Config {
@@ -58,6 +58,10 @@ export interface Config {
   claudeCompat: boolean;
   /** Mức suy nghĩ gửi cho claude/agy (--effort); trống = mặc định của CLI. */
   effort?: Effort;
+  /** Orchestrator: số lần sửa tối đa khi người duyệt chấm chưa đạt. */
+  reviewRounds: number;
+  /** Chat: tự soát câu trả lời bằng model nhỏ (auto = chỉ khi có code hoặc trả lời dài). */
+  chatReview: "auto" | "on" | "off";
 }
 
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -77,8 +81,8 @@ export const DEFAULT_CONFIG: Config = {
   planner: "claude:claude-opus-5-5",
   executor: "agy:gemini-4-carbon-low",
   mode: "chat",
-  review: false,
-  maxSteps: 6,
+  review: true,
+  maxSteps: 4,
   presets: {},
   verbose: false,
   agentPerm: "ask",
@@ -86,6 +90,8 @@ export const DEFAULT_CONFIG: Config = {
   plugins: {},
   marketplaces: {},
   claudeCompat: true,
+  reviewRounds: 2,
+  chatReview: "auto",
 };
 
 export const CONFIG_DIR = process.env.AIC_HOME ?? join(homedir(), ".ai-centralize");
@@ -98,6 +104,11 @@ export function loadConfig(): Config {
     const cfg: Config = { ...DEFAULT_CONFIG, plugins: {}, marketplaces: {}, presets: {}, ...rest };
     // đổi tiền tố cũ gemini: → agy:
     for (const k of ["model", "planner", "executor"] as const) cfg[k] = cfg[k].replace(/^gemini:/, "agy:");
+    // Từ 0.8: mặc định có vòng duyệt và tối đa 4 bước (cấu hình cũ chưa có reviewRounds).
+    if (raw.reviewRounds === undefined) {
+      cfg.review = true;
+      if (cfg.maxSteps > 4) cfg.maxSteps = 4;
+    }
     return cfg;
   } catch {
     return { ...DEFAULT_CONFIG, presets: {}, plugins: {}, marketplaces: {} };

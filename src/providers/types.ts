@@ -8,8 +8,11 @@ export interface ChatMessage {
 }
 
 export interface Usage {
+  /** Token vào không nằm trong cache (tính đầy đủ vào hạn mức). */
   inputTokens: number;
   outputTokens: number;
+  /** Token vào đọc từ cache (rẻ hơn nhiều). */
+  cachedTokens?: number;
 }
 
 /** Quyền dùng tool của model: chỉ chat, được đọc file, hoặc được sửa file (trong thư mục đang đứng). */

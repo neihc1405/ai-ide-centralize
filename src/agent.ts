@@ -142,7 +142,8 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
     "--permission-prompt-tool", "stdio",
     "--tools", AGENT_TOOLS.join(","),
     "--append-system-prompt",
-    "Trả lời người dùng bằng tiếng Việt, ngắn gọn. Thư mục làm việc là thư mục dự án của người dùng." + (o.system ? "\n\n" + o.system : ""),
+    "Trả lời người dùng bằng tiếng Việt, ngắn gọn. Thư mục làm việc là thư mục dự án của người dùng. " +
+      "Sau khi sửa code, tự kiểm tra bằng cách chạy build/test/lint sẵn có của dự án (nếu có) trước khi kết thúc; lỗi thì sửa tiếp. Cuối cùng nói rõ đã kiểm tra bằng lệnh gì và kết quả." + (o.system ? "\n\n" + o.system : ""),
   ];
   if (!process.env.AIC_CLAUDE_FULL) args.push("--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands");
   if (o.resume) args.push("--resume", o.resume);
@@ -306,8 +307,9 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
       case "result": {
         const u = ev.usage ?? {};
         usage = {
-          inputTokens: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0),
+          inputTokens: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
           outputTokens: u.output_tokens ?? 0,
+          cachedTokens: u.cache_read_input_tokens ?? 0,
         };
         if (typeof ev.duration_api_ms === "number") apiMs = ev.duration_api_ms;
         if (ev.is_error) errorMsg = String(ev.result ?? ev.subtype ?? "lỗi không rõ");

@@ -14,7 +14,7 @@ export interface Plan {
   steps: PlanStep[];
 }
 
-export type PhaseKind = "plan" | "step" | "synth" | "review";
+export type PhaseKind = "plan" | "step" | "synth" | "review" | "fix";
 
 export interface Phase {
   kind: PhaseKind;
@@ -38,6 +38,12 @@ export interface OrchestratorOptions {
   executor: ModelRef;
   run: Runner;
   review?: boolean;
+  /** Số lần sửa tối đa khi người duyệt chưa đạt (mặc định 2). */
+  rounds?: number;
+  /** Bỏ lập kế hoạch (việc đơn giản): executor làm luôn 1 bước. */
+  skipPlan?: boolean;
+  /** Sau mỗi lần duyệt (để CLI hiện kết quả vào khối tiến trình). */
+  onReview?: (key: string, round: number, r: Review) => void;
   maxSteps?: number;
   /** Chỉ dẫn thêm cho planner. */
   plannerNotes?: string;
@@ -73,12 +79,56 @@ const EXEC_TOOLS: Record<ToolsMode, string> = {
   edit: "Đọc/sửa file trong dự án khi bước yêu cầu; nói ngắn gọn đã sửa gì.",
 };
 
-const SYNTH_SYSTEM = `Gộp kết quả các bước thành câu trả lời cuối cùng, mạch lạc cho người dùng, dùng markdown.
-Không nhắc đến "bước", "planner" hay "executor". Giữ nguyên code và số liệu. Không dùng công cụ.`;
+export const REVIEW_SYSTEM = `Bạn là người DUYỆT kết quả. Chấm câu trả lời theo 4 tiêu chí: ĐÚNG (không sai kiến thức, logic, số liệu), ĐỦ (làm hết các ý của yêu cầu), ĐÚNG TRỌNG TÂM (trả lời đúng câu hỏi), CODE CHẠY ĐƯỢC (nếu có code: cú pháp, import, trường hợp biên, lệnh đúng).
+Chỉ bắt lỗi thật, bỏ qua văn phong và độ dài. Trả lời DUY NHẤT một JSON, không markdown:
+{"pass": boolean, "score": số 0-10, "issues": [tối đa 5 câu ngắn, cụ thể], "fix": "chỉ dẫn sửa cụ thể ≤ 80 từ, rỗng nếu pass", "replan": boolean}
+pass = true khi score ≥ 8 và không có lỗi nghiêm trọng. replan = true chỉ khi cách tiếp cận sai từ gốc, phải làm lại từ đầu.`;
 
-const REVIEW_SYSTEM = `Bạn là người duyệt cuối. Kiểm tra câu trả lời có đáp ứng đúng yêu cầu không.
-- Nếu đã đạt: chỉ trả lời đúng một chữ: OK
-- Nếu có lỗi hoặc thiếu sót quan trọng: trả về bản đã sửa hoàn chỉnh (không bình luận).`;
+const FIX_SYSTEM = `Bạn sửa câu trả lời theo nhận xét của người duyệt. Trả về BẢN HOÀN CHỈNH đã sửa cho người dùng (giữ nguyên phần đúng, không bình luận, không nhắc đến việc duyệt hay sửa). Dùng markdown khi cần.`;
+
+const LAST_STEP = `\n\nĐây là BƯỚC CUỐI: viết câu trả lời hoàn chỉnh cho người dùng, gộp kết quả các bước trước (giữ nguyên code, lệnh, số liệu), không nhắc đến "bước", "planner" hay "executor".`;
+
+export interface Review {
+  pass: boolean;
+  score: number;
+  issues: string[];
+  fix: string;
+  replan?: boolean;
+  /** Bỏ qua duyệt (câu trả lời ngắn). */
+  skipped?: boolean;
+}
+
+/** Đọc JSON của người duyệt; không đọc được thì coi như đạt nếu chỉ có "OK". */
+export function parseReview(text: string): Review {
+  const t = text.trim();
+  const a = t.indexOf("{");
+  const b = t.lastIndexOf("}");
+  if (a >= 0 && b > a) {
+    try {
+      const o = JSON.parse(escapeControlCharsInStrings(t.slice(a, b + 1)));
+      const score = Math.max(0, Math.min(10, Number(o.score ?? (o.pass ? 9 : 5))));
+      const issues = Array.isArray(o.issues) ? o.issues.map(String).filter(Boolean).slice(0, 5) : [];
+      return { pass: Boolean(o.pass) || (score >= 8 && !issues.length), score, issues, fix: String(o.fix ?? ""), replan: Boolean(o.replan) };
+    } catch {
+      /* rơi xuống dưới */
+    }
+  }
+  return /^ok\b/i.test(t) ? { pass: true, score: 9, issues: [], fix: "" } : { pass: true, score: 7, issues: [], fix: "", skipped: true };
+}
+
+/** Câu trả lời ngắn, không có code: không cần tốn một lượt duyệt. */
+export const reviewWorthy = (answer: string) => /```/.test(answer) || answer.length > 400;
+
+/** Mô tả kết quả duyệt một dòng. */
+export const reviewLine = (r: Review) =>
+  r.skipped ? "bỏ qua" : r.pass ? `đạt ${r.score}/10` : `chưa đạt ${r.score}/10 · ${r.issues.length} vấn đề`;
+
+/** Nhận xét dạng markdown (xem bằng Ctrl+O). */
+export const reviewMarkdown = (r: Review) =>
+  `**${r.pass ? "Đạt" : "Chưa đạt"}: ${r.score}/10**` +
+  (r.issues.length ? "\n\n" + r.issues.map((i) => `- ${i}`).join("\n") : "") +
+  (r.fix ? `\n\n**Cần sửa:** ${r.fix}` : "") +
+  (r.replan ? "\n\n_Làm lại kế hoạch từ đầu._" : "");
 
 /** Tách JSON từ phản hồi của planner (chịu được ```json ... ``` và chữ thừa). */
 export function parsePlan(text: string, maxSteps: number): Plan {
@@ -139,14 +189,18 @@ export interface OrchestratedResult {
   steps: string[];
   plan: Plan;
   answer: string;
-  /** Có review: "ok" nếu planner duyệt, "edited" nếu planner sửa. */
-  review?: "ok" | "edited";
+  /** Các lần duyệt (rỗng nếu tắt duyệt). */
+  reviews: Review[];
+  /** Số lần đã sửa. */
+  fixes: number;
 }
 
 /**
- * Chạy một nhiệm vụ theo kiểu orchestrator:
- * planner (mạnh) → executor (rẻ) chạy từng bước → executor tổng hợp → (tuỳ chọn) planner duyệt.
- * Chỉ lượt tạo ra câu trả lời cuối được đánh dấu final để CLI hiện theo luồng.
+ * Chạy một nhiệm vụ theo kiểu orchestrator, có vòng duyệt:
+ *   planner lập kế hoạch → executor làm từng bước (bước cuối viết luôn câu trả lời, không cần lượt tổng hợp)
+ *   → planner duyệt (JSON: đạt/chưa, điểm, vấn đề, cách sửa)
+ *   → chưa đạt: executor sửa đúng các vấn đề (hoặc lập lại kế hoạch nếu sai từ gốc) → duyệt lại
+ *   → dừng khi đạt, hết số lần sửa, hoặc điểm không tăng; trả về bản điểm cao nhất.
  */
 export async function runOrchestrated(
   task: string,
@@ -155,104 +209,135 @@ export async function runOrchestrated(
   opts: OrchestratorOptions,
 ): Promise<OrchestratedResult> {
   const { planner, executor, run } = opts;
-  const maxSteps = opts.maxSteps ?? 6;
+  const maxSteps = opts.maxSteps ?? 4;
   const tools = opts.tools ?? "off";
   const ctx = opts.context ? `\n\n${opts.context}` : "";
+  const rounds = opts.rounds ?? 2;
+  const review = opts.review !== false;
+  let planRound = 0;
 
-  // 1. Lập kế hoạch
-  const planRes = await run({ kind: "plan", key: "plan", label: "Lập kế hoạch", spin: "Đang lập kế hoạch", final: false }, planner, {
-    model: planner.model,
-    system:
-      PLANNER_SYSTEM.replace("{MAX}", String(maxSteps)).replace("{EXEC_CAP}", EXEC_CAP[tools]) +
-      (opts.plannerNotes ? `\nChỉ dẫn thêm từ người dùng: ${opts.plannerNotes}` : "") + ctx,
-    messages: [{ role: "user", content: `${historyContext(history, 12000)}Nhiệm vụ:\n${task}` }],
-    maxTokens: 4096,
-    signal: opts.signal,
-    tools: tools === "off" ? "off" : "read",
-  });
-  let plan: Plan;
-  try {
-    plan = parsePlan(planRes.text, maxSteps);
-  } catch {
-    // Planner không trả JSON hợp lệ: làm 1 bước với chính yêu cầu, không dừng lại.
-    plan = { goal: task, steps: [{ id: 1, title: "Thực hiện yêu cầu", instruction: task }] };
-  }
+  const makePlan = async (extra = ""): Promise<Plan> => {
+    planRound++;
+    if (opts.skipPlan && !extra) return { goal: task, steps: [{ id: 1, title: "Trả lời", instruction: task }] };
+    const key = planRound === 1 ? "plan" : `plan:${planRound}`;
+    const planRes = await run({ kind: "plan", key, label: planRound === 1 ? "Lập kế hoạch" : "Lập lại kế hoạch", spin: "Đang lập kế hoạch", final: false }, planner, {
+      model: planner.model,
+      system:
+        PLANNER_SYSTEM.replace("{MAX}", String(maxSteps)).replace("{EXEC_CAP}", EXEC_CAP[tools]) +
+        (opts.plannerNotes ? `\nChỉ dẫn thêm từ người dùng: ${opts.plannerNotes}` : "") + ctx,
+      messages: [{ role: "user", content: `${historyContext(history, 8000)}Nhiệm vụ:\n${task}${extra}` }],
+      maxTokens: 2048,
+      signal: opts.signal,
+      tools: tools === "off" ? "off" : "read",
+    });
+    try {
+      return parsePlan(planRes.text, maxSteps);
+    } catch {
+      // Planner không trả JSON hợp lệ: làm 1 bước với chính yêu cầu, không dừng lại.
+      return { goal: task, steps: [{ id: 1, title: "Thực hiện yêu cầu", instruction: task }] };
+    }
+  };
+
+  const execute = async (plan: Plan, tag: string): Promise<{ answer: string; results: string[] }> => {
+    const planText = plan.steps.map((s) => `${s.id}. ${s.title}`).join("\n");
+    const n = plan.steps.length;
+    const notes = plan.notes ? `\nGhi chú của planner: ${plan.notes}` : "";
+    const results: string[] = [];
+    for (const step of plan.steps) {
+      const last = step.id === n;
+      // Bước cuối (viết câu trả lời) cần đủ kết quả trước; bước giữa chỉ cần bước liền trước đầy đủ, còn lại rút gọn.
+      const prev = results
+        .map((r, i) => {
+          const full = last || i === results.length - 1;
+          return `### Kết quả bước ${i + 1}: ${plan.steps[i]!.title}${full ? "" : " (rút gọn)"}\n${clip(r, full ? 6000 : 800)}`;
+        })
+        .join("\n\n");
+      const res = await run(
+        {
+          kind: "step",
+          key: `step${tag}:${step.id}`,
+          label: stepLabel(step, n),
+          spin: n === 1 ? "Đang thực hiện" : stepLabel(step, n),
+          // Có duyệt thì chưa hiện ra vội: chỉ hiện bản cuối đã duyệt.
+          final: last && !review,
+          header: false,
+        },
+        executor,
+        {
+          model: executor.model,
+          system: EXECUTOR_SYSTEM.replace("{TOOLS}", EXEC_TOOLS[tools]) + ctx,
+          tools,
+          messages: [
+            {
+              role: "user",
+              content:
+                `${historyContext(history, 3000)}Yêu cầu gốc: ${task}\nMục tiêu: ${plan.goal}${notes}\n\n` +
+                (n > 1 ? `Kế hoạch:\n${planText}\n\n` : "") +
+                (prev ? `${prev}\n\n` : "") +
+                `## Việc của bạn${n > 1 ? `: bước ${step.id}: ${step.title}` : ""}\n${step.instruction}${last && n > 1 ? LAST_STEP : ""}`,
+            },
+          ],
+          signal: opts.signal,
+        },
+      );
+      results.push(res.text);
+    }
+    return { answer: results[results.length - 1] ?? "", results };
+  };
+
+  let plan = await makePlan();
   opts.onPlan?.(plan);
+  let { answer, results } = await execute(plan, "");
 
-  const planText = plan.steps.map((s) => `${s.id}. ${s.title}`).join("\n");
-  const single = plan.steps.length === 1;
-  // ≤ 2 bước: ghép thẳng kết quả các bước, bỏ lượt tổng hợp (đỡ 1 lượt gọi executor).
-  const direct = plan.steps.length <= 2;
-  const notes = plan.notes ? `\nGhi chú của planner: ${plan.notes}` : "";
-
-  // 2. Thực thi từng bước
-  const results: string[] = [];
-  for (const step of plan.steps) {
-    // Bước liền trước: nguyên văn (thường cần dùng tiếp); các bước cũ hơn: rút gọn.
-    const prev = results
-      .map((r, i) => {
-        const last = i === results.length - 1;
-        return `### Kết quả bước ${i + 1}: ${plan.steps[i]!.title}${last ? "" : " (rút gọn)"}\n${last ? clip(r, 8000) : clip(r, 1200)}`;
-      })
-      .join("\n\n");
-    const res = await run(
-      {
-        kind: "step",
-        key: `step:${step.id}`,
-        label: stepLabel(step, plan.steps.length),
-        spin: single ? "Đang thực hiện" : stepLabel(step, plan.steps.length),
-        final: single,
-        header: false,
-      },
-      executor,
-      {
-        model: executor.model,
-        system: EXECUTOR_SYSTEM.replace("{TOOLS}", EXEC_TOOLS[tools]) + ctx,
-        tools,
-        messages: [
-          {
-            role: "user",
-            content:
-              `${historyContext(history, 4000)}Yêu cầu gốc: ${task}\nMục tiêu: ${plan.goal}${notes}\n\nKế hoạch:\n${planText}\n\n` +
-              (prev ? `${prev}\n\n` : "") +
-              `## Việc của bạn: bước ${step.id}: ${step.title}\n${step.instruction}`,
-          },
-        ],
-        signal: opts.signal,
-      },
-    );
-    results.push(res.text);
+  const reviews: Review[] = [];
+  let fixes = 0;
+  if (!review || !reviewWorthy(answer)) {
+    if (review) reviews.push({ pass: true, score: 0, issues: [], fix: "", skipped: true });
+    return { plan, answer, steps: results, reviews, fixes };
   }
 
-  // 3. Tổng hợp (chỉ khi nhiều bước)
-  let answer = single ? (results[0] ?? "") : results.map((r, i) => `## ${plan.steps[i]!.title}\n\n${r}`).join("\n\n");
-  if (!direct) {
-    const syn = await run({ kind: "synth", key: "synth", label: "Tổng hợp câu trả lời", final: true, header: false }, executor, {
+  let best = { answer, score: -1 };
+  for (let round = 1; ; round++) {
+    const key = `review:${round}`;
+    const rev = await run({ kind: "review", key, label: `Duyệt lần ${round}`, spin: "Đang duyệt kết quả", final: false }, planner, {
+      model: planner.model,
+      system: REVIEW_SYSTEM,
+      messages: [{ role: "user", content: `Yêu cầu của người dùng:\n${task}\n\nCâu trả lời cần duyệt:\n${clip(answer, 24000)}` }],
+      maxTokens: 1024,
+      effort: "low", // chỉ chấm điểm: không cần suy nghĩ dài
+      signal: opts.signal,
+    });
+    const r = parseReview(rev.text);
+    reviews.push(r);
+    opts.onReview?.(key, round, r);
+    const prevScore = best.score;
+    if (r.score > best.score) best = { answer, score: r.score };
+    if (r.pass || r.skipped) return { plan, answer, steps: results, reviews, fixes };
+    // hết lượt sửa, hoặc đã sửa mà điểm không tăng: dừng, lấy bản tốt nhất
+    if (fixes >= rounds || (round > 1 && r.score <= prevScore)) break;
+    fixes++;
+    const issues = r.issues.map((i) => `- ${i}`).join("\n");
+    if (r.replan && fixes === 1) {
+      plan = await makePlan(`\n\nLần làm trước bị người duyệt đánh giá chưa đạt vì:\n${issues}\n${r.fix}\nHãy lập kế hoạch khác tránh các lỗi này.`);
+      opts.onPlan?.(plan);
+      ({ answer, results } = await execute(plan, `#${fixes}`));
+      continue;
+    }
+    const fix = await run({ kind: "fix", key: `fix:${fixes}`, label: `Sửa lần ${fixes} · ${r.issues.length || 1} vấn đề`, spin: "Đang sửa theo nhận xét", final: false }, executor, {
       model: executor.model,
-      system: SYNTH_SYSTEM,
+      system: FIX_SYSTEM + ctx,
+      tools,
       messages: [
         {
           role: "user",
-          content: `Yêu cầu: ${task}\n\n` + results.map((r, i) => `### ${plan.steps[i]!.title}\n${r}`).join("\n\n"),
+          content:
+            `Yêu cầu gốc của người dùng:\n${task}\n\nCâu trả lời hiện tại:\n${clip(answer, 20000)}\n\n` +
+            `Người duyệt chấm ${r.score}/10, các vấn đề:\n${issues || "- (không nêu cụ thể)"}\n\nCách sửa: ${r.fix || "sửa các vấn đề trên"}`,
         },
       ],
       signal: opts.signal,
     });
-    answer = syn.text;
+    if (fix.text.trim()) answer = fix.text.trim();
   }
-
-  // 4. Planner duyệt (tuỳ chọn): trả "OK" nếu đạt, nên chỉ tốn ít token ra.
-  if (opts.review) {
-    const rev = await run({ kind: "review", key: "review", label: "Duyệt câu trả lời", spin: "Planner đang duyệt", final: false }, planner, {
-      model: planner.model,
-      system: REVIEW_SYSTEM,
-      messages: [{ role: "user", content: `Yêu cầu: ${task}\n\nCâu trả lời:\n${answer}` }],
-      signal: opts.signal,
-    });
-    const t = rev.text.trim();
-    if (/^ok[.!]?$/i.test(t) || t.length < 10) return { plan, answer, review: "ok", steps: results };
-    return { plan, answer: t, review: "edited", steps: results };
-  }
-
-  return { plan, answer, steps: results };
+  return { plan, answer: best.answer, steps: results, reviews, fixes };
 }

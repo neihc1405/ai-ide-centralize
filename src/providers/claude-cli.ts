@@ -1,5 +1,5 @@
 import { findCommand, flattenMessages, runProcess } from "./subprocess.js";
-import type { ChatRequest, ChatResult, Provider } from "./types.js";
+import type { ChatRequest, ChatResult, Provider, Usage } from "./types.js";
 import { noteClaudeRateLimit } from "../quota.js";
 
 /**
@@ -53,7 +53,7 @@ export class ClaudeCliProvider implements Provider {
     let text = "";
     let final: string | undefined;
     let streamed = false;
-    let usage = { inputTokens: 0, outputTokens: 0 };
+    let usage: Usage = { inputTokens: 0, outputTokens: 0 };
     let apiMs: number | undefined;
     let errorMsg: string | undefined;
     const pending = new Map<string, { name: string; detail: string; input?: Record<string, any> }>();
@@ -100,8 +100,9 @@ export class ClaudeCliProvider implements Provider {
       } else if (ev.type === "result" || ("usage" in ev && "stop_reason" in ev && !ev.type)) {
         const u = ev.usage ?? {};
         usage = {
-          inputTokens: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0),
+          inputTokens: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
           outputTokens: u.output_tokens ?? 0,
+          cachedTokens: u.cache_read_input_tokens ?? 0,
         };
         if (typeof ev.duration_api_ms === "number") apiMs = ev.duration_api_ms;
         if (ev.is_error) errorMsg = String(ev.result ?? "lỗi không rõ");

@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { findCommand, flattenMessages, runProcess } from "./subprocess.js";
-import type { ChatRequest, ChatResult, Provider } from "./types.js";
+import type { ChatRequest, ChatResult, Provider, Usage } from "./types.js";
 import { refreshAgy } from "../quota.js";
 
 /**
@@ -12,14 +12,14 @@ import { refreshAgy } from "../quota.js";
  *  - `--sandbox` (giới hạn terminal) và `--mode plan`
  *  - prompt dặn rõ không dùng tool
  * Khi bật tool (/tools read|edit): chạy trong thư mục bạn đang đứng, --mode plan (đọc) hoặc accept-edits (sửa).
- * Mỗi lần gọi vẫn tốn ~11-14 giây và ~19k token ngữ cảnh (agy tự nạp, không tắt được).
+ * Mỗi lần gọi agy tự nạp ~17k token ngữ cảnh; --disable-slash-commands giúp phần này được cache (chỉ ~2k token tính đầy đủ).
  *
  * Đọc `--output-format stream-json`: event "step_update" có text_delta (step_type agent_response),
  * event "result" có response, usage, duration_seconds.
  * Đổi cờ bằng AIC_AGY_ARGS nếu cần (giữ {prompt} và {model}).
  */
 const DEFAULT_ARGS =
-  "-p {prompt} --model {model} --output-format stream-json --sandbox --mode {mode} --print-timeout 600s";
+  "-p {prompt} --model {model} --output-format stream-json --sandbox --mode {mode} --print-timeout 600s --disable-slash-commands";
 
 const NO_TOOLS = "QUAN TRỌNG: chỉ trả lời trực tiếp bằng chữ. Không dùng bất kỳ tool nào, không chạy lệnh, không đọc hay ghi file.";
 const FEW_TOOLS = "Chỉ dùng tool khi thật sự cần xem (hoặc sửa) file trong thư mục dự án; câu hỏi chung thì trả lời thẳng.";
@@ -88,7 +88,7 @@ export class AgyCliProvider implements Provider {
     let buf = "";
     let text = "";
     let final: string | undefined;
-    let usage: { inputTokens: number; outputTokens: number } | undefined;
+    let usage: Usage | undefined;
     let apiMs: number | undefined;
     let error: string | undefined;
     let lastTextStep: number | undefined;
@@ -137,9 +137,13 @@ export class AgyCliProvider implements Provider {
         const r = ev.result;
         if (typeof r.response === "string") final = r.response;
         if (r.usage) {
+          // input_tokens thường không gồm phần cache; nếu lớn hơn cache thì coi như đã gồm và trừ ra.
+          const inp = r.usage.input_tokens ?? 0;
+          const cached = r.usage.cache_read_tokens ?? 0;
           usage = {
-            inputTokens: (r.usage.input_tokens ?? 0) + (r.usage.cache_read_tokens ?? 0),
+            inputTokens: inp > cached && cached > 0 ? inp - cached : inp,
             outputTokens: (r.usage.output_tokens ?? 0) + (r.usage.thinking_tokens ?? 0),
+            cachedTokens: cached,
           };
         }
         if (typeof r.duration_seconds === "number") apiMs = Math.round(r.duration_seconds * 1000);
