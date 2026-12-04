@@ -12,14 +12,24 @@ export interface Session {
   history: ChatMessage[];
   /** session_id của Claude Code cho chế độ agent (để nối tiếp). */
   agentSessionId?: string;
+  /** Workspace chứa phiên (phiên cũ chưa có → "default"). */
+  workspace?: string;
+  /** Tóm tắt chạy của hội thoại: bao phủ history[0..upto). */
+  summary?: { text: string; upto: number };
+  /** Model trả lời lượt gần nhất (để biết khi nào đổi model). */
+  lastModel?: string;
+  /** Số tin trong history lúc lượt agent gần nhất kết thúc (agent tự nhớ phần trước đó). */
+  agentUpto?: number;
 }
+
+export const wsOf = (s: Session) => s.workspace ?? "default";
 
 const DIR = join(CONFIG_DIR, "sessions");
 
-export function newSession(cwd: string): Session {
+export function newSession(cwd: string, workspace = "default"): Session {
   const now = new Date();
   const id = now.toISOString().replace(/[-:T]/g, "").slice(0, 14) + "-" + Math.random().toString(36).slice(2, 6);
-  return { id, cwd, title: "", created: now.toISOString(), updated: now.toISOString(), history: [] };
+  return { id, cwd, title: "", created: now.toISOString(), updated: now.toISOString(), history: [], workspace };
 }
 
 /** Lưu phiên sau mỗi lượt (bỏ qua phiên chưa có tin nhắn). */
@@ -38,8 +48,8 @@ export function saveSession(s: Session): void {
   }
 }
 
-/** Các phiên đã lưu, mới nhất trước. cwd: chỉ lấy phiên của thư mục đó. */
-export function listSessions(cwd?: string): Session[] {
+/** Các phiên đã lưu, mới nhất trước. Lọc theo thư mục và/hoặc workspace. */
+export function listSessions(cwd?: string, workspace?: string): Session[] {
   let files: string[] = [];
   try {
     files = readdirSync(DIR).filter((f) => f.endsWith(".json"));
@@ -54,7 +64,24 @@ export function listSessions(cwd?: string): Session[] {
       /* bỏ file hỏng */
     }
   }
-  return all.filter((s) => !cwd || s.cwd === cwd).sort((a, b) => b.updated.localeCompare(a.updated));
+  return all
+    .filter((s) => (!cwd || s.cwd === cwd) && (!workspace || wsOf(s) === workspace))
+    .sort((a, b) => b.updated.localeCompare(a.updated));
+}
+
+/** Chuyển các phiên từ workspace này sang workspace khác (khi xoá/đổi tên). */
+export function moveSessions(from: string, to: string): number {
+  let n = 0;
+  for (const s of listSessions(undefined, from)) {
+    s.workspace = to;
+    try {
+      writeFileSync(join(DIR, `${s.id}.json`), JSON.stringify(s));
+      n++;
+    } catch {
+      /* bỏ qua */
+    }
+  }
+  return n;
 }
 
 export function timeAgo(iso: string): string {

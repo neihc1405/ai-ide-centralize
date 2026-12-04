@@ -114,6 +114,7 @@ function renderLine(l: string, width: number): string[] {
 export class MarkdownStream {
   private buf = "";
   private partialShown = ""; // phần dòng dở dang đã in thô
+  private partialPrefix = ""; // tiền tố đã in trước phần dở dang ("│ " trong code)
   private inCode = false;
   private table: string[] = [];
   private indent: string;
@@ -122,13 +123,27 @@ export class MarkdownStream {
   /** Dòng trống chờ in: chỉ in khi còn nội dung phía sau (không để trống ở cuối câu trả lời). */
   private pendingBlank = false;
 
-  /** first: tiền tố cho dòng đầu tiên (ví dụ "⏺ "), các dòng sau dùng indent. */
-  constructor(indent = "", first?: string) {
+  private sink: (s: string) => void;
+  private live: boolean;
+
+  /**
+   * first: tiền tố cho dòng đầu tiên (ví dụ "⏺ "), các dòng sau dùng indent.
+   * sink: nơi ghi (mặc định màn hình); có sink riêng thì không hiện chữ dở dang.
+   */
+  constructor(indent = "", first?: string, sink?: (s: string) => void, private maxW = 100) {
     this.rest = indent;
     this.indent = first ?? indent;
+    this.sink = sink ?? out;
+    this.live = !sink && isTTY;
   }
 
+  /** Chữ thường: giới hạn ~100 cột cho dễ đọc. */
   private width(): number {
+    return Math.min(cols() - displayWidth(this.rest) - 1, this.maxW);
+  }
+
+  /** Bảng và code: dùng hết bề ngang. */
+  private fullWidth(): number {
     return cols() - displayWidth(this.rest) - 1;
   }
 
@@ -158,38 +173,39 @@ export class MarkdownStream {
 
   private clearPartial(): void {
     if (!this.partialShown) return;
-    if (isTTY) {
-      const w = displayWidth(this.indent + this.partialShown);
+    if (this.live) {
+      const w = displayWidth(this.indent + this.partialPrefix + this.partialShown);
       const rows = Math.max(1, Math.ceil(w / cols()));
-      out((rows > 1 ? `\x1b[${rows - 1}A` : "") + "\r\x1b[J");
-    } else out("\n");
+      this.sink((rows > 1 ? `\x1b[${rows - 1}A` : "") + "\r\x1b[J");
+    } else this.sink("\n");
     this.partialShown = "";
   }
 
   private showPartial(): void {
-    if (!isTTY || this.table.length || !this.buf) return;
+    if (!this.live || this.table.length || !this.buf) return;
     if (!this.inCode && !this.buf.trim()) return;
     // chỉ in thô phần mới; phần cũ đã có trên màn hình
     const add = this.buf.slice(this.partialShown.length);
     if (!add) return;
     if (!this.partialShown) {
       this.flushBlank();
-      out(this.indent + (this.inCode ? c.gray("│ ") : ""));
+      this.partialPrefix = this.inCode ? "│ " : "";
+      this.sink(this.indent + (this.inCode ? c.gray("│ ") : ""));
     }
-    out(add);
+    this.sink(add);
     this.partialShown = this.buf;
   }
 
   private flushBlank(): void {
     if (!this.pendingBlank) return;
     this.pendingBlank = false;
-    out("\n");
+    this.sink("\n");
   }
 
   private write(lines: string[]): void {
     this.flushBlank();
     for (const l of lines) {
-      out(this.indent + l + "\n");
+      this.sink(this.indent + l + "\n");
       this.indent = this.rest;
     }
   }
@@ -198,7 +214,7 @@ export class MarkdownStream {
     if (!this.table.length) return;
     const t = this.table;
     this.table = [];
-    this.write(renderTable(t, this.width()));
+    this.write(renderTable(t, this.fullWidth()));
     this.lastBlank = false;
   }
 
@@ -218,7 +234,7 @@ export class MarkdownStream {
       return;
     }
     if (this.inCode) {
-      const w = this.width() - 2;
+      const w = this.fullWidth() - 2;
       let rest = line.replace(/\t/g, "  ");
       const parts: string[] = [];
       do {
@@ -249,4 +265,13 @@ export function renderMarkdown(text: string, indent = "", first?: string): void 
   const s = new MarkdownStream(indent, first);
   s.push(text.trim() + "\n");
   s.end();
+}
+
+/** Markdown → các dòng đã định dạng (dùng cho trình xem chi tiết). */
+export function renderMarkdownLines(text: string, indent = "", maxW = 100): string[] {
+  let buf = "";
+  const s = new MarkdownStream(indent, undefined, (t) => (buf += t), maxW);
+  s.push(text.trim() + "\n");
+  s.end();
+  return buf.replace(/\n$/, "").split("\n");
 }

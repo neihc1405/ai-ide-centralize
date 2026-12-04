@@ -7,9 +7,17 @@ import { emitKeypressEvents } from "node:readline";
 import { spawn } from "node:child_process";
 import { banner, shortPath, VERSION } from "./banner.js";
 import { expandMentions, listFiles } from "./files.js";
-import { listSessions, newSession, saveSession, timeAgo, type Session } from "./session.js";
+import { listSessions, moveSessions, newSession, saveSession, timeAgo, wsOf, type Session } from "./session.js";
+import { dirOk, loadWorkspaces, saveWorkspaces, slugWs, WS_KEYS, wsForDir, type Workspace } from "./workspace.js";
+import { buildHandoff, HANDOFF_NOTE, handoffText, needsSummary, updateSummary, type Handoff } from "./context.js";
+import { LiveBlock } from "./liveblock.js";
+import { showSections, type Section } from "./viewer.js";
+import { killChildren } from "./providers/subprocess.js";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { resolve as resolvePath } from "node:path";
 import * as rlp from "node:readline/promises";
-import { runOrchestrated, type Phase } from "./orchestrator.js";
+import { runOrchestrated, stepLabel, type Phase, type Plan } from "./orchestrator.js";
 import { MarkdownStream, renderMarkdown } from "./markdown.js";
 import { Spinner } from "./spinner.js";
 import { Tracer } from "./trace.js";
@@ -50,13 +58,16 @@ const COMMANDS: { name: string; args?: string; desc: string }[] = [
   { name: "/skills", args: "[add|new|remove|show] …", desc: "Xem, gọi, cài (GitHub/đường dẫn), tạo skill" },
   { name: "/plugin", args: "[install|marketplace|enable|disable|update|remove] …", desc: "Cài và quản lý plugin, marketplace" },
   { name: "/style", args: "[ngan|vua|chi-tiet]", desc: "Độ dài câu trả lời (mặc định: ngắn)" },
+  { name: "/workspace", args: "[new|switch|list|rename|delete|dir|notes|set] …", desc: "Workspace chat riêng (alias /ws)" },
+  { name: "/ws", args: "[tên]", desc: "Đổi workspace nhanh" },
+  { name: "/expand", desc: "Xem chi tiết từng bước của lượt orchestrator vừa rồi (Ctrl+O)" },
   { name: "/resume", desc: "Mở lại một phiên trò chuyện đã lưu" },
   { name: "/compact", desc: "Tóm tắt hội thoại để giảm ngữ cảnh" },
   { name: "/context", desc: "Ngữ cảnh đang dùng bao nhiêu token" },
   { name: "/cost", desc: "Token đã dùng theo từng model (như /usage)" },
   { name: "/clear", desc: "Bắt đầu hội thoại mới" },
   { name: "/update", desc: "Cập nhật aic lên bản mới nhất" },
-  { name: "/exit", desc: "Thoát" },
+  { name: "/exit", desc: "Thoát (hoặc gõ exit, quit, :q, Ctrl+D)" },
 ];
 
 const HELP =
@@ -64,6 +75,8 @@ const HELP =
   COMMANDS.map((c) => `  ${(c.name + (c.args ? " " + c.args : "")).padEnd(34)} ${c.desc}`).join("\n") +
   `
 Phím tắt: Esc hoặc Ctrl+C khi đang trả lời = dừng · Ctrl+C khi đang gõ = xoá dòng, 2 lần ở dòng trống = thoát
+  Thoát: exit · quit · :q · /exit · Ctrl+D (phiên được lưu, mở lại bằng aic -c)
+  Ctrl+O = mở/thu gọn chi tiết các bước orchestrator vừa chạy
   Shift+Tab = đổi chế độ: chat → orchestrator → agent (hỏi khi sửa) → agent (tự sửa file) · ↑/↓ = lịch sử · \ rồi Enter = xuống dòng
   @đường/dẫn = đính kèm file · !lệnh = chạy lệnh shell, kết quả đưa vào ngữ cảnh
 Skill/plugin: /tên-skill [yêu cầu] để gọi · /skills add owner/repo · /plugin install owner/repo
@@ -79,6 +92,15 @@ class App {
   history: ChatMessage[] = [];
   abort?: AbortController;
   session: Session = newSession(process.cwd());
+  wsFile = loadWorkspaces();
+  ws: Workspace = this.wsFile.list.default!;
+  /** Khối tiến trình orchestrator đang chạy. */
+  block?: LiveBlock;
+  /** Chi tiết lượt orchestrator gần nhất (Ctrl+O). */
+  lastRun?: { title: string; sections: Section[] };
+  private runLog: Section[] = [];
+  private streamedFinal = false;
+  private summaryJob?: Promise<void>;
   /** Kết quả lệnh ! chờ gửi kèm câu hỏi tiếp theo. */
   pending: string[] = [];
 
@@ -105,6 +127,93 @@ class App {
     return Math.ceil(this.history.reduce((a, m) => a + m.content.length, 0) / 4);
   }
 
+  /** Lưu cấu hình; khoá nào workspace có giá trị riêng thì lưu vào workspace thay vì cấu hình chung. */
+  saveCfg(): void {
+    const global = loadConfig();
+    const toSave: Config = { ...this.cfg };
+    let wsChanged = false;
+    for (const k of WS_KEYS) {
+      if (this.ws[k] === undefined) continue;
+      if (this.cfg[k] !== this.ws[k]) {
+        (this.ws as any)[k] = this.cfg[k];
+        wsChanged = true;
+      }
+      (toSave as any)[k] = global[k];
+    }
+    saveConfig(toSave);
+    if (wsChanged) this.saveWs();
+  }
+
+  saveWs(): void {
+    saveWorkspaces(this.wsFile);
+  }
+
+  wsNotes(): string {
+    return this.ws.notes ? `Ghi chú của workspace "${this.ws.name}":\n${this.ws.notes}` : "";
+  }
+
+  /** Model rẻ để tóm tắt nền: claude:haiku nếu có Claude, không thì executor. */
+  cheapRef(): ModelRef {
+    try {
+      const r = this.ref("claude:haiku");
+      if (r.provider.isConfigured()) return r;
+    } catch {
+      /* không có claude */
+    }
+    return this.ref(this.cfg.executor);
+  }
+
+  /**
+   * Ngữ cảnh cho lượt mới (tóm tắt chạy + tin gần nhất). Đổi model so với lượt trước thì báo một dòng
+   * và trả switched = true để thêm lời dặn "tiếp nối tự nhiên".
+   */
+  async handoff(label: string, history: ChatMessage[]): Promise<{ h: Handoff; switched: boolean }> {
+    if (this.summaryJob) {
+      const sp = new Spinner("Đang cập nhật tóm tắt ngữ cảnh").start();
+      await this.summaryJob.catch(() => {});
+      sp.clear();
+    }
+    const h = buildHandoff(this.session, history);
+    const prev = this.session.lastModel;
+    const switched = Boolean(prev && prev !== label && history.length > 1);
+    if (switched)
+      out(
+        c.gray(
+          `  ↪ ${prev} → ${label} · mang theo ${h.summarized ? "tóm tắt + " : ""}${h.recent} tin gần nhất (~${fmtNum(h.tokens)} token)\n`,
+        ),
+      );
+    return { h, switched };
+  }
+
+  /** Sau mỗi lượt: lưu phiên, tóm tắt nền nếu hội thoại đã dài. */
+  afterTurn(label: string): void {
+    this.session.lastModel = label;
+    this.save();
+    this.kickSummary();
+  }
+
+  /** Tóm tắt chạy nền nếu hội thoại đã dài (sau mỗi lượt, khi mở lại phiên). */
+  kickSummary(): void {
+    if (!this.summaryJob && needsSummary(this.session, this.history)) {
+      const ref = this.cheapRef();
+      this.summaryJob = updateSummary(this.session, this.history.slice(), ref)
+        .then(() => this.save())
+        .catch(() => {})
+        .finally(() => (this.summaryJob = undefined));
+    }
+  }
+
+  /** Lưu phiên, dừng tiến trình con, nhắc cách mở lại. */
+  shutdown(): void {
+    this.block?.finish();
+    killChildren();
+    if (this.history.length) {
+      this.save();
+      const w = this.ws.name !== "default" ? ` -w ${this.ws.name}` : "";
+      out(c.gray(`\n  Đã lưu phiên · mở lại: `) + c.bold(`aic -c${w}`) + "\n");
+    }
+  }
+
   statusLine(): string {
     const mode =
       this.cfg.mode === "chat"
@@ -115,7 +224,7 @@ class App {
             ? `${c.magenta("⏵⏵⏵")} agent · ${c.magenta("tự sửa file")} · ${this.agentModel()}`
             : `${c.cyan("⏵⏵⏵")} agent · ${c.cyan("hỏi trước khi sửa")} · ${this.agentModel()}`;
     const ctx = this.history.length ? ` · ~${fmtNum(this.contextTokens())} token` : "";
-    return `  ${mode}${c.gray(ctx + " · shift+tab đổi chế độ")}`;
+    return `  ${c.cyan("▣ " + this.ws.name)} ${c.gray("·")} ${mode}${c.gray(ctx + " · shift+tab đổi chế độ")}`;
   }
 
   /** Shift+Tab: chat → orchestrator → agent (hỏi) → agent (tự sửa file) → chat. */
@@ -129,7 +238,7 @@ class App {
       this.cfg.mode = "chat";
       this.cfg.agentPerm = "ask";
     }
-    saveConfig(this.cfg);
+    this.saveCfg();
   }
 
   /** Model cho agent: model chat nếu là Claude, không thì claude:sonnet (agy chưa hỗ trợ xin phép từng thao tác). */
@@ -175,6 +284,19 @@ class App {
   async agent(input: string): Promise<void> {
     const prompt = this.prepare(input);
     const model = this.agentModel();
+    const label = `agent ${model}`;
+    const s = this.session;
+    let full = prompt;
+    if (this.history.length && (!s.agentSessionId || (s.agentUpto ?? 0) < this.history.length)) {
+      // Agent (claude) chỉ nhớ các lượt agent của nó: đưa thêm phần hội thoại với model khác.
+      const { h } = await this.handoff(label, [...this.history, { role: "user", content: prompt }]);
+      const since = s.agentSessionId ? this.history.slice(s.agentUpto ?? 0) : undefined;
+      const ctx = since
+        ? handoffText({ messages: since, summarized: false, recent: since.length, tokens: 0 }, 12000)
+        : handoffText({ ...h, messages: h.messages.slice(0, -1) });
+      if (ctx)
+        full = `${since ? "Trong lúc đó, hội thoại tiếp tục với model khác" : "Ngữ cảnh hội thoại trước đó"}:\n${ctx}\n\n---\nYêu cầu mới:\n${prompt}`;
+    }
     if (!this.cfg.model.startsWith("claude:") && !this.warnedAgentModel) {
       this.warnedAgentModel = true;
       out(c.yellow(`  ⎿ Agent dùng Claude (${model}): agy chưa hỗ trợ hỏi phép từng thao tác.\n`));
@@ -182,14 +304,14 @@ class App {
     this.tracer.begin();
     const res = await runAgentTurn({
       model: model.replace(/^claude:/, ""),
-      prompt,
+      prompt: full,
       cwd: process.cwd(),
       perm: this.cfg.agentPerm,
       resume: this.session.agentSessionId,
       alwaysAllow: this.agentAllow,
       signal: this.abort?.signal,
       ask: (t, i) => this.askPermission(t, i),
-      system: [STYLE_PROMPT[this.cfg.style], skillIndex(this.exts())].filter(Boolean).join("\n\n"),
+      system: [STYLE_PROMPT[this.cfg.style], this.wsNotes(), skillIndex(this.exts())].filter(Boolean).join("\n\n"),
       stats: this.cfg.verbose,
     });
     this.usage.add(model, res.usage);
@@ -204,7 +326,8 @@ class App {
     });
     if (res.sessionId) this.session.agentSessionId = res.sessionId;
     this.history.push({ role: "user", content: prompt }, { role: "assistant", content: res.text });
-    this.save();
+    this.session.agentUpto = this.history.length;
+    this.afterTurn(label);
   }
   warnedAgentModel = false;
 
@@ -234,33 +357,43 @@ class App {
     });
   }
 
-  async resumeMenu(): Promise<string> {
-    const list = listSessions().slice(0, 50);
+  async resumeMenu(all = false): Promise<string> {
+    const list = listSessions(undefined, all ? undefined : this.ws.name).slice(0, 80);
+    if (!list.length && !all) return `Workspace ${this.ws.name} chưa có phiên nào. /resume all để xem mọi workspace.`;
     if (!list.length) return "Chưa có phiên nào được lưu.";
+    if (!stdin.isTTY)
+      return list.slice(0, 20).map((s) => `  ${s.title || "(không tên)"} ${c.gray(`· ${wsOf(s)} · ${timeAgo(s.updated)}`)}`).join("\n");
     const here = process.cwd();
     const v = await pick(
-      "Mở lại phiên",
-      list.map((s) => ({
-        label: s.title || "(không tên)",
-        value: s.id,
-        hint: `${timeAgo(s.updated)} · ${s.history.length} tin${s.cwd !== here ? " · " + shortPath(s.cwd) : ""}`,
-      })),
+      all ? "Mở lại phiên (mọi workspace)" : `Mở lại phiên · ${this.ws.name}`,
+      [
+        ...list.map((s) => ({
+          label: s.title || "(không tên)",
+          value: s.id,
+          hint: `${timeAgo(s.updated)} · ${s.history.length} tin${all ? " · ▣ " + wsOf(s) : ""}${!all && s.cwd !== here ? " · " + shortPath(s.cwd) : ""}`,
+        })),
+        ...(all ? [] : [{ label: "… phiên ở workspace khác", value: "*all", hint: "" }]),
+      ],
       undefined,
       { allowCustom: false },
     );
     if (!v) return "Giữ nguyên.";
-    return this.loadSession(list.find((s) => s.id === v)!);
+    if (v === "*all") return this.resumeMenu(true);
+    const s = list.find((x) => x.id === v)!;
+    if (wsOf(s) !== this.ws.name && this.wsFile.list[wsOf(s)]) out(this.useWorkspace(wsOf(s), false) + "\n");
+    return this.loadSession(s);
   }
 
   loadSession(s: Session): string {
     this.session = s;
     this.history = s.history;
+    this.kickSummary();
     const last = [...s.history].reverse().find((m) => m.role === "assistant");
     if (last) {
       out(c.gray(`  Câu trả lời cuối của phiên:\n`));
-      renderMarkdown(last.content.length > 3000 ? last.content.slice(0, 3000) + "\n…" : last.content, "  ");
+      renderMarkdown(last.content.length > 1500 ? last.content.slice(0, 1500) + "\n…" : last.content, "  ", c.gray("⏺ "));
     }
-    return `Đã mở lại phiên "${s.title}" (${s.history.length} tin).`;
+    return c.gray(`  ⎿ Đã mở lại phiên "${s.title}" (${s.history.length} tin) · /clear để bắt đầu mới`);
   }
 
   async compact(): Promise<string> {
@@ -278,6 +411,7 @@ class App {
       { role: "user", content: `Tóm tắt cuộc trò chuyện trước:\n${res.text}` },
       { role: "assistant", content: "Đã nắm nội dung, tiếp tục nhé." },
     ];
+    this.session.summary = undefined;
     this.save();
     return `Đã tóm tắt: ngữ cảnh ~${fmtNum(before)} → ~${fmtNum(this.contextTokens())} token.`;
   }
@@ -299,8 +433,16 @@ class App {
    */
   async runModel(phase: Phase, ref: ModelRef, req: ChatRequest): Promise<ChatResult> {
     const model = formatRef(ref);
-    const show = phase.final || this.cfg.verbose;
-    const sp = new Spinner(phase.spin ?? phase.label, model).start();
+    // Câu trả lời cuối của orchestrator: thu gọn khối tiến trình trước khi hiện chữ.
+    if (this.block && phase.final) this.collapseBlock();
+    const block = this.block;
+    const key = phase.key ?? phase.label;
+    const show = phase.final;
+    if (block) {
+      block.add(key, phase.label);
+      block.set(key, { state: "run", meta: model });
+    }
+    const sp = block ? undefined : new Spinner(phase.spin ?? phase.label, model).start();
     const t0 = Date.now();
     let first: number | undefined;
     let chars = 0;
@@ -310,18 +452,22 @@ class App {
       chars += d.length;
       if (show) {
         if (!md) {
-          sp.clear();
+          sp?.clear();
           md = this.answerStream(phase, model);
+          this.streamedFinal = true;
         }
         md.push(d);
-      } else sp.set(`${fmtNum(chars)} ký tự`);
+      } else if (block) block.set(key, { meta: `${model} · ${fmtNum(chars)} ký tự` });
+      else sp?.set(`${fmtNum(chars)} ký tự`);
     };
+    const onStatus = (st: string) => (block ? block.set(key, { meta: `${model} · ${st}` }) : sp?.set(st));
     let res: ChatResult;
     try {
-      res = await ref.provider.chat({ ...req, onText, onStatus: (st) => sp.set(st) });
+      res = await ref.provider.chat({ ...req, onText, onStatus });
     } catch (e) {
       md?.end();
-      sp.fail(`${phase.label} lỗi`, `${model} · ${fmtSec(Date.now() - t0)}`);
+      if (block) block.set(key, { state: "fail" });
+      else sp?.fail(`${phase.label} lỗi`, `${model} · ${fmtSec(Date.now() - t0)}`);
       throw e;
     }
     const wall = Date.now() - t0;
@@ -336,20 +482,55 @@ class App {
       outputTokens: res.usage.outputTokens,
       chars,
     });
-    const info = this.cfg.verbose
-      ? `${model} · ${fmtSec(wall)} · in ${fmtNum(res.usage.inputTokens)} · out ${fmtNum(res.usage.outputTokens)}`
-      : `${model} · ${fmtSec(wall)}`;
+    const tokens = `in ${fmtNum(res.usage.inputTokens)} · out ${fmtNum(res.usage.outputTokens)}`;
+    this.runLog.push({ title: phase.label, meta: `${model} · ${fmtSec(wall)} · ${tokens}`, body: res.text });
+    if (block) {
+      block.set(key, { state: "done", meta: this.cfg.verbose ? `${model} · ${tokens}` : model });
+      return res;
+    }
     if (!md && show && res.text) {
       // provider không stream: hiện cả khối
-      sp.clear();
+      sp?.clear();
       md = this.answerStream(phase, model);
+      this.streamedFinal = true;
       md.push(res.text);
     }
     if (md) {
       md.end();
-      if (this.cfg.verbose) out(c.gray(`  ⎿ ${info}`) + "\n");
-    } else sp.succeed(phase.label, info);
+      if (this.cfg.verbose) out(c.gray(`  ⎿ ${model} · ${fmtSec(wall)} · ${tokens}`) + "\n");
+    } else if (phase.kind === "review") sp?.clear();
+    else sp?.succeed(phase.label, this.cfg.verbose ? `${model} · ${fmtSec(wall)} · ${tokens}` : `${model} · ${fmtSec(wall)}`);
     return res;
+  }
+
+  /** Thu khối tiến trình orchestrator về một dòng. */
+  collapseBlock(): void {
+    const b = this.block;
+    if (!b) return;
+    this.block = undefined;
+    const steps = b.items.filter((i) => i.key.startsWith("step:")).length;
+    const failed = b.items.some((i) => i.state === "fail");
+    b.finish(
+      failed
+        ? undefined
+        : `${c.green("⏺")} ${c.bold("Orchestrator")} ${c.gray(`· kế hoạch ${steps} bước · ${fmtSec(Date.now() - b.t0)} · ctrl+o xem từng bước`)}`,
+    );
+  }
+
+  /** Ctrl+O / /expand: xem chi tiết lượt orchestrator gần nhất. */
+  async openDetails(): Promise<void> {
+    if (!this.lastRun) {
+      out(c.gray("  ⎿ Chưa có chi tiết nào: chạy một nhiệm vụ ở chế độ orchestrator trước.\n"));
+      return;
+    }
+    if (!stdin.isTTY) {
+      for (const sec of this.lastRun.sections) {
+        out(`${c.orange("⏺")} ${c.bold(sec.title)} ${c.gray(sec.meta ?? "")}\n`);
+        renderMarkdown(sec.body, "  ");
+      }
+      return;
+    }
+    await showSections(this.lastRun.title, this.lastRun.sections);
   }
 
   /** Chỗ hiện câu trả lời: "⏺ chữ…" như Claude Code; có tiêu đề khi là một bước của orchestrator. */
@@ -448,6 +629,20 @@ class App {
         return opts([["claude", "Claude Code"], ["agy", "Antigravity"]]);
       case "/orchestrator":
         return opts(Object.entries(allPresets(this.cfg)).map(([n, p]) => [n, `${p.planner} → ${p.executor}`]));
+      case "/ws":
+      case "/workspace":
+        return opts([
+          ...Object.values(this.wsFile.list).map((w): [string, string] => [w.name, w.name === this.ws.name ? "đang dùng" : w.dir ? shortPath(w.dir) : ""]),
+          ["new ", "tạo workspace mới"],
+          ["list", "danh sách"],
+          ["rename ", "đổi tên"],
+          ["delete ", "xoá (phiên chuyển về default)"],
+          ["dir ", "đổi thư mục làm việc"],
+          ["notes ", "ghi chú luôn gửi kèm cho model"],
+          ["set ", "model/chế độ riêng: set model claude:opus"],
+        ]);
+      case "/resume":
+        return opts([["all", "phiên của mọi workspace"]]);
       case "/style":
         return opts([["ngan", "ngắn gọn (mặc định)"], ["vua", "vừa đủ"], ["chi-tiet", "chi tiết"]]);
       case "/skills":
@@ -483,6 +678,7 @@ class App {
       .map((p) => `  ${p.displayName}: ${p.isConfigured() ? c.green("đã cấu hình") : c.yellow("chưa cấu hình, " + p.authHint())}`)
       .join("\n");
     return [
+      `Workspace: ${c.bold(this.ws.name)} · ${shortPath(process.cwd())}${this.ws.notes ? c.gray(" · có ghi chú") : ""}`,
       `Chế độ:   ${c.bold(this.cfg.mode)}`,
       `Chat:     ${this.cfg.model}`,
       `Agent:    ${this.agentModel()} · ${this.cfg.agentPerm === "edit" ? "tự sửa file" : "hỏi trước khi sửa"}`,
@@ -515,7 +711,7 @@ class App {
     const r = this.ref(spec);
     this.cfg[key] = formatRef(r);
     if (key !== "model") this.cfg.preset = undefined; // đã chỉnh tay, không còn khớp preset
-    saveConfig(this.cfg);
+    this.saveCfg();
     const warn = r.provider.isConfigured() ? "" : c.yellow(` (chưa cấu hình: ${r.provider.authHint()})`);
     return `${key} → ${this.cfg[key]}${warn}`;
   }
@@ -539,17 +735,19 @@ class App {
 
   async chat(input: string): Promise<void> {
     const r = this.ref(this.cfg.model);
+    const label = formatRef(r);
     this.history.push({ role: "user", content: this.prepare(input) });
-    this.tracer.begin();
     try {
+      const { h, switched } = await this.handoff(label, this.history);
+      this.tracer.begin();
       const res = await this.runModel({ kind: "step", label: "Trả lời", final: true, header: false }, r, {
         model: r.model,
-        system: `${SYSTEM_PROMPT}\n${STYLE_PROMPT[this.cfg.style]}`,
-        messages: this.history,
+        system: [SYSTEM_PROMPT, STYLE_PROMPT[this.cfg.style], this.wsNotes(), switched ? HANDOFF_NOTE : ""].filter(Boolean).join("\n"),
+        messages: h.messages,
         signal: this.abort?.signal,
       });
       this.history.push({ role: "assistant", content: res.text });
-      this.save();
+      this.afterTurn(label);
     } catch (e) {
       this.history.pop(); // bỏ câu hỏi lỗi để lịch sử luân phiên user/assistant
       throw e;
@@ -560,30 +758,69 @@ class App {
     task = this.prepare(task);
     const planner = this.ref(this.cfg.planner);
     const executor = this.ref(this.cfg.executor);
-    const before = this.history.slice();
+    const label = `orchestrator ${formatRef(planner)} → ${formatRef(executor)}`;
+    const { h, switched } = await this.handoff(label, [...this.history, { role: "user", content: task }]);
+    const ctx = handoffText({ ...h, messages: h.messages.slice(0, -1) });
+    const short = (r: ModelRef) => formatRef(r).replace(/^(claude|agy):/, "");
     this.tracer.begin();
-    const res = await runOrchestrated(task, before, {
-      planner,
-      executor,
-      run: (phase, ref, req) => this.runModel(phase, ref, req),
-      review: this.cfg.review,
-      maxSteps: this.cfg.maxSteps,
-      plannerNotes: this.cfg.plannerNotes,
-      context: STYLE_PROMPT[this.cfg.style],
-      signal: this.abort?.signal,
-      onPlan: (plan) => {
-        if (plan.steps.length < 2) return;
-        plan.steps.forEach((s, i) => out(c.gray(`${i === 0 ? "  ⎿ " : "    "}${s.id}. ${s.title}\n`)));
-      },
-    });
+    this.runLog = [];
+    this.streamedFinal = false;
+    let plan: Plan | undefined;
+    this.block = new LiveBlock(`Orchestrator · ${short(planner)} → ${short(executor)}`).start();
+    this.block.add("plan", "Lập kế hoạch");
+    const saveRun = (answer?: string) => {
+      const sections: Section[] = [];
+      if (plan)
+        sections.push({
+          title: `Kế hoạch · ${plan.steps.length} bước`,
+          meta: this.runLog[0]?.meta,
+          body:
+            (plan.goal ? `**Mục tiêu:** ${plan.goal}\n\n` : "") +
+            (plan.notes ? `**Ghi chú cho executor:** ${plan.notes}\n\n` : "") +
+            plan.steps.map((s) => `${s.id}. **${s.title}** — ${s.instruction}`).join("\n"),
+          open: true,
+        });
+      sections.push(...this.runLog.slice(plan ? 1 : 0));
+      if (answer) sections.push({ title: "Câu trả lời cuối", body: answer });
+      this.lastRun = { title: `Orchestrator · ${task.replace(/\s+/g, " ").slice(0, 60)}`, sections };
+    };
+    let res;
+    try {
+      res = await runOrchestrated(task, ctx, {
+        planner,
+        executor,
+        run: (phase, ref, req) => this.runModel(phase, ref, req),
+        review: this.cfg.review,
+        maxSteps: this.cfg.maxSteps,
+        plannerNotes: this.cfg.plannerNotes,
+        context: [STYLE_PROMPT[this.cfg.style], this.wsNotes(), switched ? HANDOFF_NOTE : ""].filter(Boolean).join("\n"),
+        signal: this.abort?.signal,
+        onPlan: (p) => {
+          plan = p;
+          for (const st of p.steps) this.block?.add(`step:${st.id}`, stepLabel(st, p.steps.length));
+          if (p.steps.length > 2) this.block?.add("synth", "Tổng hợp câu trả lời");
+        },
+      });
+    } catch (e) {
+      this.block?.finish();
+      this.block = undefined;
+      saveRun();
+      throw e;
+    }
+    this.collapseBlock();
+    if (!this.streamedFinal && res.review !== "edited") renderMarkdown(res.answer, "  ", c.orange("⏺") + " ");
     if (res.review === "edited") {
       out(`${c.orange("⏺")} ${c.bold("Planner đã chỉnh lại câu trả lời")}\n`);
       renderMarkdown(res.answer, "  ");
     }
+    saveRun(res.answer);
     this.history.push({ role: "user", content: task }, { role: "assistant", content: res.answer });
-    this.save();
-    const tail = [res.review === "ok" ? "planner đã duyệt" : "", `tổng ${fmtSec(this.tracer.totalMs())}`, "/trace xem chi tiết"].filter(Boolean);
-    out(c.gray(`  ⎿ ${tail.join(" · ")}\n`));
+    this.afterTurn(label);
+    const tail = [
+      res.review === "ok" ? "✓ planner đã duyệt" : "",
+      this.cfg.verbose ? `tổng ${fmtSec(this.tracer.totalMs())}` : "",
+    ].filter(Boolean);
+    if (tail.length) out(c.gray(`  ⎿ ${tail.join(" · ")}\n`));
   }
 
   applyPreset(name: string): string {
@@ -596,7 +833,7 @@ class App {
     this.cfg.plannerNotes = p.plannerNotes;
     this.cfg.preset = name;
     this.cfg.mode = "orchestrator";
-    saveConfig(this.cfg);
+    this.saveCfg();
     return `Orchestrator → ${c.bold(name)}: ${this.cfg.planner} lập kế hoạch → ${this.cfg.executor} thực thi` +
       `${p.review ? ", có duyệt lại" : ""}. Đã chuyển sang chế độ orchestrator.`;
   }
@@ -646,7 +883,7 @@ class App {
       plannerNotes: notes || undefined,
     };
     this.cfg.presets[name] = preset;
-    saveConfig(this.cfg);
+    this.saveCfg();
     return this.applyPreset(name);
   }
 
@@ -691,7 +928,7 @@ class App {
       const n = v.slice(4);
       delete this.cfg.presets[n];
       if (this.cfg.preset === n) this.cfg.preset = undefined;
-      saveConfig(this.cfg);
+      this.saveCfg();
       return `Đã xoá preset ${n}` + (BUILTIN_PRESETS[n] ? " (preset có sẵn cùng tên vẫn còn)" : "");
     }
     return "";
@@ -849,7 +1086,7 @@ class App {
         const p = find(rest[0]);
         if (!p) return c.yellow(`Không thấy plugin ${rest[0] ?? ""}`);
         this.cfg.plugins[p.key] = { enabled: sub === "enable" };
-        saveConfig(this.cfg);
+        this.saveCfg();
         this.refreshExts();
         return `Plugin ${c.bold(p.name)} → ${sub === "enable" ? c.green("bật") : c.yellow("tắt")}`;
       }
@@ -861,7 +1098,7 @@ class App {
         if (p.from === "claude") return c.yellow(`${p.name} là plugin của Claude Code: gỡ bằng claude (/plugin), hoặc tắt ở đây: /plugin disable ${p.name}`);
         removePlugin(p.key);
         delete this.cfg.plugins[p.key];
-        saveConfig(this.cfg);
+        this.saveCfg();
         this.refreshExts();
         return `Đã gỡ plugin ${p.name}`;
       }
@@ -1009,7 +1246,7 @@ class App {
               : ""),
         );
       }
-      saveConfig(this.cfg);
+      this.saveCfg();
       this.refreshExts();
       return lines.join("\n");
     } finally {
@@ -1027,7 +1264,7 @@ class App {
         const mk = readMarketplace(f.dir);
         if (!mk) return c.yellow(`${src} không có .claude-plugin/marketplace.json`);
         this.cfg.marketplaces[mk.name] = /^[.~/]/.test(src) ? f.dir : src;
-        saveConfig(this.cfg);
+        this.saveCfg();
         return `${c.green("✓")} Đã thêm marketplace ${c.bold(mk.name)} (${mk.plugins.length} plugin) · cài: /plugin install <tên>@${mk.name}`;
       } finally {
         f.cleanup();
@@ -1036,12 +1273,236 @@ class App {
     if (sub === "remove" || sub === "rm") {
       if (!src || !this.cfg.marketplaces[src]) return c.yellow(`Không có marketplace ${src ?? ""} (do aic thêm)`);
       delete this.cfg.marketplaces[src];
-      saveConfig(this.cfg);
+      this.saveCfg();
       return `Đã bỏ marketplace ${src}`;
     }
     const mks = knownMarketplaces(this.cfg);
     if (!mks.length) return "Chưa có marketplace. Thêm: /plugin marketplace add anthropics/skills";
     return mks.map((m) => `  ${c.bold(m.name.padEnd(28))} ${c.gray((m.from === "claude" ? "Claude Code · " : "") + m.source)}`).join("\n");
+  }
+
+  // ───────────── workspace ─────────────
+
+  /** Chuyển sang workspace: cd vào thư mục của nó, áp model/chế độ riêng, mở phiên gần nhất (nếu resume). */
+  useWorkspace(name: string, resume = true): string {
+    const ws = this.wsFile.list[name];
+    if (!ws) return c.yellow(`Không có workspace ${name}. Tạo: /ws new ${name}`);
+    if (this.history.length) this.save();
+    this.wsFile.current = name;
+    this.saveWs();
+    const g = loadConfig();
+    for (const k of WS_KEYS) (this.cfg as any)[k] = ws[k] ?? g[k];
+    let warn = "";
+    if (ws.dir) {
+      if (dirOk(ws.dir)) process.chdir(ws.dir);
+      else warn = c.yellow(` (không thấy thư mục ${ws.dir})`);
+    }
+    this.ws = ws;
+    this.agentAllow.clear();
+    this.lastRun = undefined;
+    this.refreshExts();
+    const last = resume ? listSessions(name === "default" ? process.cwd() : undefined, name)[0] : undefined;
+    let tail = "";
+    if (last) {
+      this.session = last;
+      this.history = last.history;
+      this.kickSummary();
+      tail = c.gray(`\n  ⎿ tiếp tục phiên "${last.title}" (${last.history.length} tin, ${timeAgo(last.updated)}) · /clear để bắt đầu mới`);
+    } else {
+      this.session = newSession(process.cwd(), name);
+      this.history = [];
+    }
+    const own = WS_KEYS.filter((k) => ws[k] !== undefined).map((k) => `${k} ${ws[k]}`);
+    return `${c.green("⏺")} Workspace ${c.bold(name)} ${c.gray(`· ${shortPath(process.cwd())}${own.length ? " · " + own.join(" · ") : ""}`)}${warn}${tail}`;
+  }
+
+  workspaceList(): string {
+    const all = listSessions();
+    return Object.values(this.wsFile.list)
+      .map((w) => {
+        const ss = all.filter((s) => wsOf(s) === w.name);
+        const cur = w.name === this.ws.name;
+        return (
+          `${cur ? c.green("●") : c.gray("○")} ${c.bold(w.name.padEnd(16))} ${c.gray(w.dir ? shortPath(w.dir) : "(thư mục đang đứng)")}` +
+          c.gray(` · ${ss.length} phiên${ss[0] ? " · " + timeAgo(ss[0].updated) : ""}${w.notes ? " · có ghi chú" : ""}`)
+        );
+      })
+      .join("\n");
+  }
+
+  async workspaceMenu(): Promise<string> {
+    const all = listSessions();
+    const v = await pick(
+      "Workspace",
+      [
+        ...Object.values(this.wsFile.list).map((w) => {
+          const n = all.filter((s) => wsOf(s) === w.name).length;
+          return { label: (w.name === this.ws.name ? "● " : "  ") + w.name, value: "use:" + w.name, hint: `${w.dir ? shortPath(w.dir) : "thư mục đang đứng"} · ${n} phiên` };
+        }),
+        { label: "+ Tạo workspace mới…", value: "new", hint: `thư mục mặc định: ${shortPath(process.cwd())}` },
+        { label: `✎ Cài đặt workspace ${this.ws.name}…`, value: "edit", hint: "tên, thư mục, ghi chú, model riêng, xoá" },
+      ],
+      "use:" + this.ws.name,
+      { allowCustom: false },
+    );
+    if (!v) return "Giữ nguyên.";
+    if (v.startsWith("use:")) return this.useWorkspace(v.slice(4));
+    if (v === "new") {
+      const name = await this.ask("Tên workspace");
+      if (!name) return "Đã huỷ.";
+      const dir = await this.ask("Thư mục làm việc", process.cwd());
+      return this.workspaceCommand(`new ${slugWs(name)} ${dir}`);
+    }
+    const isDefault = this.ws.name === "default";
+    const act = await pick(
+      `Workspace ${this.ws.name}`,
+      [
+        ...(isDefault ? [] : [{ label: "Đổi tên", value: "rename", hint: "" }]),
+        { label: "Đổi thư mục làm việc", value: "dir", hint: this.ws.dir ? shortPath(this.ws.dir) : "(thư mục đang đứng)" },
+        { label: "Ghi chú cho model", value: "notes", hint: this.ws.notes ? this.ws.notes.slice(0, 40) : "trống" },
+        { label: "Ghim model/chế độ đang dùng cho workspace này", value: "pin", hint: `${this.cfg.mode} · ${this.cfg.model}` },
+        { label: "Bỏ model riêng (dùng cấu hình chung)", value: "unpin", hint: "" },
+        ...(isDefault ? [] : [{ label: "Xoá workspace", value: "delete", hint: "phiên chuyển về default" }]),
+      ],
+      undefined,
+      { allowCustom: false },
+    );
+    if (!act) return "Giữ nguyên.";
+    if (act === "rename") {
+      const n = await this.ask("Tên mới", this.ws.name);
+      return this.workspaceCommand(`rename ${this.ws.name} ${n}`);
+    }
+    if (act === "dir") return this.workspaceCommand(`dir ${await this.ask("Thư mục", this.ws.dir ?? process.cwd())}`);
+    if (act === "notes") return this.workspaceCommand(`notes ${await this.ask("Ghi chú (trống để xoá)", this.ws.notes ?? "")}`);
+    if (act === "pin") {
+      for (const k of WS_KEYS) (this.ws as any)[k] = this.cfg[k];
+      this.saveWs();
+      return `Đã ghim ${this.cfg.mode} · chat ${this.cfg.model} · orch ${this.cfg.planner} → ${this.cfg.executor} cho ${this.ws.name}`;
+    }
+    if (act === "unpin") return this.workspaceCommand("set clear");
+    if (act === "delete") return this.workspaceCommand(`delete ${this.ws.name}`);
+    return "";
+  }
+
+  async workspaceCommand(arg: string): Promise<string> {
+    const [sub = "", ...rest] = arg.split(/\s+/).filter(Boolean);
+    const f = this.wsFile;
+    const expand = (p: string) => resolvePath(p.replace(/^~(?=\/|$)/, homedir()));
+    switch (sub) {
+      case "":
+        return stdin.isTTY ? this.workspaceMenu() : this.workspaceList();
+      case "list":
+      case "ls":
+        return this.workspaceList();
+      case "new":
+      case "create":
+      case "add": {
+        if (!rest[0]) return c.yellow("Dùng /ws new <tên> [thư mục]");
+        const name = slugWs(rest[0]);
+        if (f.list[name]) return c.yellow(`Đã có workspace ${name}. Đổi sang: /ws ${name}`);
+        const dir = rest[1] ? expand(rest.slice(1).join(" ")) : process.cwd();
+        if (!existsSync(dir)) return c.yellow(`Không thấy thư mục ${dir}`);
+        f.list[name] = { name, dir, created: new Date().toISOString() };
+        this.saveWs();
+        return `${c.green("✓")} Đã tạo workspace ${c.bold(name)}\n` + this.useWorkspace(name);
+      }
+      case "switch":
+      case "use":
+      case "cd":
+        return rest[0] ? this.useWorkspace(rest[0]) : c.yellow("Dùng /ws switch <tên>");
+      case "rename": {
+        const [from, to] = rest.length >= 2 ? [rest[0]!, rest[1]!] : [this.ws.name, rest[0]];
+        if (!to) return c.yellow("Dùng /ws rename [tên-cũ] <tên-mới>");
+        const nt = slugWs(to);
+        if (!f.list[from]) return c.yellow(`Không có workspace ${from}`);
+        if (from === "default") return c.yellow("Không đổi tên được workspace default.");
+        if (f.list[nt]) return c.yellow(`Đã có workspace ${nt}`);
+        f.list[nt] = { ...f.list[from]!, name: nt };
+        delete f.list[from];
+        const n = moveSessions(from, nt);
+        if (f.current === from) f.current = nt;
+        if (this.ws.name === from) {
+          this.ws = f.list[nt]!;
+          this.session.workspace = nt;
+        }
+        this.saveWs();
+        return `Đã đổi tên ${from} → ${c.bold(nt)} (${n} phiên)`;
+      }
+      case "delete":
+      case "remove":
+      case "rm": {
+        const name = rest.find((r) => !r.startsWith("--")) ?? this.ws.name;
+        if (!f.list[name]) return c.yellow(`Không có workspace ${name}`);
+        if (name === "default") return c.yellow("Không xoá được workspace default.");
+        if (!rest.includes("--yes")) {
+          if (!stdin.isTTY) return c.yellow(`Thêm --yes để xác nhận xoá workspace ${name}`);
+          const ok = await pick(
+            `Xoá workspace ${name}? Phiên của nó chuyển về default, thư mục không bị đụng tới.`,
+            [
+              { label: "Không", value: "no", hint: "" },
+              { label: "Có, xoá", value: "yes", hint: "" },
+            ],
+            "no",
+            { allowCustom: false },
+          );
+          if (ok !== "yes") return "Đã huỷ.";
+        }
+        if (this.ws.name === name) this.save();
+        const n = moveSessions(name, "default");
+        delete f.list[name];
+        if (f.current === name) f.current = "default";
+        this.saveWs();
+        const sw = this.ws.name === name ? "\n" + this.useWorkspace("default", false) : "";
+        return `Đã xoá workspace ${name} · ${n} phiên chuyển về default${sw}`;
+      }
+      case "dir": {
+        const dir = expand(rest.join(" ") || process.cwd());
+        if (!existsSync(dir)) return c.yellow(`Không thấy thư mục ${dir}`);
+        this.ws.dir = dir;
+        this.saveWs();
+        process.chdir(dir);
+        this.refreshExts();
+        return `Thư mục của ${this.ws.name} → ${shortPath(dir)}`;
+      }
+      case "notes":
+      case "note":
+        this.ws.notes = rest.join(" ") || undefined;
+        this.saveWs();
+        return this.ws.notes ? `Ghi chú của ${this.ws.name} → ${this.ws.notes}` : `Đã xoá ghi chú của ${this.ws.name}`;
+      case "set": {
+        const [k, ...v] = rest;
+        const val = v.join(" ");
+        if (k === "clear") {
+          for (const key of WS_KEYS) delete (this.ws as any)[key];
+          this.saveWs();
+          const g = loadConfig();
+          for (const key of WS_KEYS) (this.cfg as any)[key] = g[key];
+          return `${this.ws.name} dùng lại cấu hình chung.`;
+        }
+        if (!k || !(WS_KEYS as readonly string[]).includes(k)) return c.yellow("Dùng /ws set model|planner|executor|mode <giá trị|clear> · /ws set clear");
+        const key = k as (typeof WS_KEYS)[number];
+        if (val === "clear" || !val) {
+          delete (this.ws as any)[key];
+          (this.cfg as any)[key] = loadConfig()[key];
+        } else if (key === "mode") {
+          const m = val === "orch" ? "orchestrator" : val;
+          if (!["chat", "orchestrator", "agent"].includes(m)) return c.yellow("mode: chat | orch | agent");
+          this.ws.mode = m as Workspace["mode"];
+          this.cfg.mode = this.ws.mode!;
+        } else {
+          (this.ws as any)[key] = formatRef(this.ref(val));
+          (this.cfg as any)[key] = this.ws[key];
+        }
+        this.saveWs();
+        return `${this.ws.name}: ${key} → ${this.ws[key] ?? "(cấu hình chung)"}`;
+      }
+      case "info":
+      case "show":
+        return this.workspaceList();
+      default:
+        if (f.list[sub]) return this.useWorkspace(sub);
+        return c.yellow(`Không có workspace ${sub}. Tạo: /ws new ${sub} · xem: /ws list`);
+    }
   }
 
   async handleCommand(line: string): Promise<boolean> {
@@ -1069,7 +1530,7 @@ class App {
         if (n > 0) {
           this.cfg.maxSteps = n;
           this.cfg.preset = undefined;
-          saveConfig(this.cfg);
+          this.saveCfg();
           out(`Số bước tối đa → ${n}\n`);
         } else out(c.yellow("Dùng /steps <số>, ví dụ /steps 4\n"));
         break;
@@ -1077,7 +1538,7 @@ class App {
       case "notes":
         this.cfg.plannerNotes = arg || undefined;
         this.cfg.preset = undefined;
-        saveConfig(this.cfg);
+        this.saveCfg();
         out(arg ? `Chỉ dẫn cho planner → ${arg}\n` : "Đã xoá chỉ dẫn cho planner.\n");
         break;
       case "mode":
@@ -1098,7 +1559,7 @@ class App {
         }
         if (arg === "chat" || arg === "orch" || arg === "orchestrator" || arg === "agent") {
           this.cfg.mode = arg === "orch" ? "orchestrator" : arg;
-          saveConfig(this.cfg);
+          this.saveCfg();
           out(`Chế độ → ${this.cfg.mode}\n`);
         } else out(c.yellow("Dùng /mode chat, /mode orch hoặc /mode agent\n"));
         break;
@@ -1119,7 +1580,7 @@ class App {
         if (v === "ask" || v === "edit") {
           this.cfg.agentPerm = v;
           this.cfg.mode = "agent";
-          saveConfig(this.cfg);
+          this.saveCfg();
           out(`Agent → ${v === "ask" ? "hỏi trước khi sửa" : "tự sửa file"}\n`);
         }
         if (this.agentAllow.size) out(c.gray(`  Đang cho phép luôn: ${[...this.agentAllow].join(", ")} (/clear để đặt lại)\n`));
@@ -1132,18 +1593,18 @@ class App {
       case "review":
         this.cfg.review = arg === "on";
         this.cfg.preset = undefined;
-        saveConfig(this.cfg);
+        this.saveCfg();
         out(`Review → ${this.cfg.review ? "bật" : "tắt"}\n`);
         break;
       case "status":
         out(this.status() + "\n");
         break;
       case "trace":
-        out(this.tracer.report() + "\n");
+        out(this.tracer.report() + "\n" + (this.lastRun ? c.gray("  Nội dung từng bước: ctrl+o hoặc /expand\n") : ""));
         break;
       case "verbose":
         this.cfg.verbose = arg !== "off";
-        saveConfig(this.cfg);
+        this.saveCfg();
         out(`Hiện kết quả từng bước → ${this.cfg.verbose ? "bật" : "tắt"}\n`);
         break;
       case "usage":
@@ -1152,13 +1613,23 @@ class App {
         break;
       case "clear":
         this.history = [];
-        this.session = newSession(process.cwd());
+        this.session = newSession(process.cwd(), this.ws.name);
+        this.lastRun = undefined;
         this.agentAllow.clear();
         this.tracer.begin();
         out("Đã bắt đầu hội thoại mới (phiên cũ vẫn mở lại được bằng /resume).\n");
         break;
       case "resume":
-        out((await this.resumeMenu()) + "\n");
+        out((await this.resumeMenu(arg === "all")) + "\n");
+        break;
+      case "workspace":
+      case "workspaces":
+      case "ws":
+        out((await this.workspaceCommand(arg)) + "\n");
+        break;
+      case "expand":
+      case "details":
+        await this.openDetails();
         break;
       case "compact":
         await this.withAbort(async () => { out((await this.compact()) + "\n"); });
@@ -1190,7 +1661,7 @@ class App {
             )) ?? "";
         if (v === "ngan" || v === "vua" || v === "chi-tiet") {
           this.cfg.style = v as Style;
-          saveConfig(this.cfg);
+          this.saveCfg();
           out(`Độ dài câu trả lời → ${v}\n`);
         } else if (v) out(c.yellow("Dùng /style ngan | vua | chi-tiet\n"));
         break;
@@ -1203,6 +1674,7 @@ class App {
       }
       case "exit":
       case "quit":
+      case "thoat":
       case "q":
         return false;
       default: {
@@ -1264,6 +1736,9 @@ class App {
   }
 }
 
+/** Gõ chữ thường cũng thoát được, như shell. */
+const EXIT_WORDS = /^(exit|quit|:q!?|:wq|thoát|thoat|bye)$/i;
+
 function flag(args: string[], name: string): string | undefined {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : undefined;
@@ -1275,9 +1750,10 @@ async function main() {
 
   if (args.includes("-h") || args.includes("--help")) {
     out(`Cách dùng: aic update | aic uninstall [--purge] | aic skills … | aic plugin …
-       aic [-c | -r] [--model M] [--planner M] [--executor M] [--mode chat|orch|agent] [-p "câu hỏi" | --orch "nhiệm vụ"]
+       aic [-w workspace] [-c | -r] [--model M] [--planner M] [--executor M] [--mode chat|orch|agent] [-p "câu hỏi" | --orch "nhiệm vụ"]
   -c, --continue   tiếp tục phiên gần nhất trong thư mục này
   -r, --resume     chọn phiên cũ để mở lại
+  -w, --workspace  mở workspace (tạo mới nếu chưa có, thư mục = thư mục đang đứng)
   --model/--planner/--executor/--mode chỉ áp dụng cho lần chạy này; dùng lệnh / trong REPL để lưu.
 \n${HELP}\n`);
     return;
@@ -1296,6 +1772,17 @@ async function main() {
     out(`ai-centralize ${VERSION}\n`);
     return;
   }
+  // Workspace: -w <tên> (tạo nếu chưa có, thư mục = thư mục đang đứng), hoặc workspace gắn với thư mục này.
+  const wsArg = flag(args, "-w") ?? flag(args, "--workspace");
+  if (wsArg) {
+    const name = slugWs(wsArg);
+    if (!app.wsFile.list[name]) {
+      app.wsFile.list[name] = { name, dir: process.cwd(), created: new Date().toISOString() };
+      app.saveWs();
+    }
+    app.useWorkspace(name, false);
+  } else app.useWorkspace(wsForDir(app.wsFile, process.cwd())?.name ?? "default", false);
+
   // Ghi đè model cho lần chạy này (không lưu)
   for (const k of ["model", "planner", "executor"] as const) {
     const v = flag(args, `--${k}`);
@@ -1326,9 +1813,9 @@ async function main() {
     banner([
       `${c.orange("✻")} ${c.bold("ai-centralize")} ${c.gray("v" + VERSION)}`,
       "",
-      c.gray("  /help trợ giúp · shift+tab đổi chế độ · @ đính kèm file · ! lệnh shell"),
+      c.gray("  /help trợ giúp · /ws workspace · /skills · shift+tab đổi chế độ · exit để thoát"),
       "",
-      c.gray(`  thư mục: ${shortPath(cwd)}`),
+      c.gray(`  workspace: `) + c.cyan(app.ws.name) + c.gray(` · ${shortPath(cwd)}`),
       c.gray(`  chat: ${app.cfg.model} · orch: ${app.cfg.planner} → ${app.cfg.executor}`),
       c.gray(`  đăng nhập: ${prov} ${c.gray("(chỉ dùng hạn mức gói, không API key)")}`),
     ]) + "\n",
@@ -1338,8 +1825,8 @@ async function main() {
 
   // -c: phiên gần nhất trong thư mục này · -r: chọn phiên
   if (args.includes("-c") || args.includes("--continue")) {
-    const last = listSessions(cwd)[0];
-    out((last ? app.loadSession(last) : "Chưa có phiên nào trong thư mục này.") + "\n");
+    const last = listSessions(app.ws.name === "default" ? cwd : undefined, app.ws.name)[0];
+    out((last ? app.loadSession(last) : c.gray(`  ⎿ Chưa có phiên nào trong workspace ${app.ws.name}.`)) + "\n");
   } else if ((args.includes("-r") || args.includes("--resume")) && stdin.isTTY) {
     out((await app.resumeMenu()) + "\n");
   }
@@ -1350,10 +1837,11 @@ async function main() {
     out(c.bold("> "));
     for await (const raw of rl) {
       out(raw + "\n");
-      if (!(await app.handle(raw.trim()))) break;
+      if (EXIT_WORDS.test(raw.trim()) || !(await app.handle(raw.trim()))) break;
       out(c.bold("\n> "));
     }
     rl.close();
+    app.shutdown();
     return;
   }
 
@@ -1361,20 +1849,29 @@ async function main() {
   app.warmModels();
   const history: string[] = [];
   process.on("SIGINT", () => app.abort?.abort());
+  process.on("exit", () => killChildren());
   let lastInterrupt = 0;
   let multi: string[] = [];
+  let prefill = "";
   while (true) {
     out("\n");
     const res = await readLine({
+      prefill,
       prompt: multi.length ? c.gray("… ") : c.bold("> "),
       history,
       suggest: (l) => (multi.length ? [] : app.suggest(l)),
-      emptyHint: multi.length ? undefined : "  / lệnh · /skills · @ file · ! shell · \\ rồi Enter để xuống dòng",
+      emptyHint: multi.length ? undefined : "  / lệnh · @ file · ! shell · ctrl+o chi tiết · \\⏎ xuống dòng · exit thoát",
       status: () => app.statusLine(),
       onShiftTab: () => app.cycleMode(),
     });
+    prefill = "";
     if (typeof res !== "string") {
       if (res.signal === "eof") break;
+      if (res.signal === "expand") {
+        prefill = res.line ?? "";
+        await app.openDetails();
+        continue;
+      }
       // Ctrl+C ở dòng trống: bấm lần nữa trong 2 giây để thoát
       if (multi.length) {
         multi = [];
@@ -1393,8 +1890,9 @@ async function main() {
     const full = (multi.length ? [...multi, res].join("\n") : res).trim();
     multi = [];
     if (full && history[0] !== full) history.unshift(full);
-    if (!(await app.handle(full))) break;
+    if (EXIT_WORDS.test(full) || !(await app.handle(full))) break;
   }
+  app.shutdown();
   out("\n");
   process.exit(0);
 }

@@ -108,8 +108,36 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 | `/skills`, `/tên-skill [yêu cầu]` | Xem, gọi, cài, tạo skill |
 | `/plugin` | Cài/bật/tắt/cập nhật/gỡ plugin, duyệt marketplace |
 | `/style ngan\|vua\|chi-tiet` | Độ dài câu trả lời (mặc định ngắn) |
+| `/ws`, `/workspace` | Workspace: tạo, đổi, đổi tên, xoá, thư mục, ghi chú, model riêng |
+| `/expand` (hoặc Ctrl+O) | Mở/thu gọn chi tiết từng bước của lượt orchestrator vừa rồi |
 | `/update` | Cập nhật lên bản mới nhất |
 | `/status`, `/usage`, `/clear`, `/exit` | |
+
+## Workspace
+
+Mỗi workspace là một không gian chat riêng: phiên riêng (`/resume` chỉ hiện phiên của workspace đang mở, `/resume all` để xem hết),
+thư mục làm việc riêng, ghi chú riêng (luôn gửi kèm cho model) và tuỳ chọn model/chế độ riêng.
+
+```bash
+aic -w shop-api                 # mở (tạo nếu chưa có, thư mục = thư mục đang đứng)
+aic -w shop-api -c              # tiếp tục phiên gần nhất của workspace
+```
+
+Trong REPL: `/ws` (menu), `/ws new <tên> [thư mục]`, `/ws <tên>` để đổi, `/ws rename`, `/ws delete` (hỏi xác nhận; phiên chuyển về `default`),
+`/ws dir <thư mục>`, `/ws notes <ghi chú>`, `/ws set model claude:opus` (model riêng; `/ws set clear` để bỏ).
+Mở `aic` trong thư mục đã gắn với một workspace thì tự vào workspace đó. Phiên cũ (trước 0.6) nằm trong `default`.
+
+## Đổi model giữa chừng vẫn liền mạch
+
+Đổi `/model`, đổi chế độ (chat ↔ orchestrator ↔ agent) hay planner → executor, model mới nhận **tóm tắt chạy** (mục tiêu, quyết định,
+thông tin quan trọng, việc còn mở) + nguyên văn các tin gần nhất, kèm lời dặn tiếp nối tự nhiên, thay vì cả hội thoại.
+Tóm tắt được cập nhật nền bằng model rẻ (claude:haiku) chỉ khi hội thoại đã dài. Mỗi lần đổi có một dòng báo:
+`↪ claude:haiku → agy:gemini-… · mang theo tóm tắt + 7 tin gần nhất (~3.5k token)`.
+Executor của orchestrator nhận kế hoạch, ghi chú của planner, kết quả bước liền trước (nguyên văn) và các bước cũ hơn (rút gọn).
+
+## Thoát
+
+`exit`, `quit`, `:q`, `/exit` hoặc Ctrl+D (Ctrl+C hai lần ở dòng trống). aic dừng các tiến trình con, lưu phiên và nhắc lệnh mở lại (`aic -c`).
 
 ## Skill và plugin
 
@@ -152,6 +180,11 @@ aic --planner claude:opus --executor agy:gemini-4-carbon-low --orch "..."
 ```
 
 ## Orchestrator hoạt động thế nào
+
+Khi chạy, mỗi bước là một dòng cập nhật tại chỗ (○ chờ · ✻ đang chạy · ✓ xong); xong thì thu gọn còn
+`⏺ Orchestrator · kế hoạch 3 bước · 19.6s · ctrl+o xem từng bước`, câu trả lời cuối hiện ngay bên dưới.
+Ctrl+O (hoặc `/expand`) mở màn hình chi tiết: kế hoạch, kết quả từng bước, có thể mở/thu gọn từng mục (Enter, `a` = tất cả, `q` đóng).
+
 
 1. **Planner** (mặc định `claude:claude-opus-5-5`) nhận nhiệm vụ, trả về kế hoạch JSON 1–6 bước.
 2. **Executor** (mặc định `agy:gemini-4-carbon-low`) chạy lần lượt từng bước, thấy kết quả các bước trước.

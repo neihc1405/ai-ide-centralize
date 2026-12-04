@@ -19,10 +19,12 @@ export interface LineInputOptions {
   status?: () => string;
   /** Shift+Tab khi không có gợi ý: đổi chế độ. */
   onShiftTab?: () => void;
+  /** Chữ điền sẵn (giữ lại dòng đang gõ sau khi mở Ctrl+O). */
+  prefill?: string;
 }
 
 /** Kết quả đọc dòng: chữ, hoặc tín hiệu Ctrl+C / Ctrl+D. */
-export type LineResult = string | { signal: "interrupt" | "eof" };
+export type LineResult = string | { signal: "interrupt" | "eof" | "expand"; line?: string };
 
 const MAX_SHOWN = 8;
 
@@ -80,8 +82,16 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
     drawn = lines.length;
   };
 
+  let saved = "";
   const onKey = (_str: string | undefined, key: { name?: string; ctrl?: boolean; shift?: boolean } = {}) => {
     if (key.name === "return" || key.name === "enter") return;
+    if (key.ctrl && key.name === "o") {
+      // Ctrl+O: mở chi tiết lượt vừa rồi, giữ lại chữ đang gõ
+      saved = rl.line ?? "";
+      signal = "expand";
+      rl.close();
+      return;
+    }
     if (key.name === "tab") {
       if (tabBase === null) tabBase = rl.line ?? "";
       const list = o.suggest(tabBase);
@@ -102,7 +112,7 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
     render();
   };
 
-  let signal: "interrupt" | "eof" | null = null;
+  let signal: "interrupt" | "eof" | "expand" | null = null;
   rl.on("SIGINT", () => {
     if (rl.line) {
       // Ctrl+C khi đang gõ: xoá dòng, giống shell
@@ -125,10 +135,11 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
     const p = rl.question(o.prompt);
     p.catch(() => {});
     const closedP = new Promise<null>((r) => rl.once("close", () => r(null)));
+    if (o.prefill) rl.write(o.prefill);
     setImmediate(() => render());
     const line = await Promise.race([p, closedP]);
     closed = true;
-    if (line === null) return { signal: signal ?? "eof" };
+    if (line === null) return signal === "expand" ? { signal, line: saved } : { signal: signal ?? "eof" };
     return line;
   } catch {
     return { signal: signal ?? "eof" };

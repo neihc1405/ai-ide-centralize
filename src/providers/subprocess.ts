@@ -79,9 +79,27 @@ export interface RunOptions {
 }
 
 /** Chạy tiến trình con, đẩy stdout theo từng đoạn, trả lỗi kèm stderr nếu exit khác 0. */
+/** Tiến trình con đang chạy (claude/agy), để thoát aic là dừng hết. */
+export const children = new Set<import("node:child_process").ChildProcess>();
+export function track<T extends import("node:child_process").ChildProcess>(child: T): T {
+  children.add(child);
+  child.once("close", () => children.delete(child));
+  return child;
+}
+export function killChildren(): void {
+  for (const ch of children) {
+    try {
+      ch.kill("SIGTERM");
+    } catch {
+      /* đã thoát */
+    }
+  }
+  children.clear();
+}
+
 export function runProcess(o: RunOptions): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(o.cmd, o.args, { stdio: ["pipe", "pipe", "pipe"], signal: o.signal, env: subscriptionOnlyEnv(), cwd: o.cwd ?? sandboxDir() });
+    const child = track(spawn(o.cmd, o.args, { stdio: ["pipe", "pipe", "pipe"], signal: o.signal, env: subscriptionOnlyEnv(), cwd: o.cwd ?? sandboxDir() }));
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", o.onStdout);
     child.stderr.setEncoding("utf8").on("data", (d) => (stderr += d));

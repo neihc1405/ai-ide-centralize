@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { findCommand, subscriptionOnlyEnv } from "./providers/subprocess.js";
+import { findCommand, subscriptionOnlyEnv, track } from "./providers/subprocess.js";
 import type { Usage } from "./providers/types.js";
 import { MarkdownStream } from "./markdown.js";
 import { Spinner } from "./spinner.js";
@@ -127,7 +127,7 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
   if (!process.env.AIC_CLAUDE_FULL) args.push("--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands");
   if (o.resume) args.push("--resume", o.resume);
 
-  const child = spawn(bin, args, { cwd: o.cwd, env: subscriptionOnlyEnv(), stdio: ["pipe", "pipe", "pipe"] });
+  const child = track(spawn(bin, args, { cwd: o.cwd, env: subscriptionOnlyEnv(), stdio: ["pipe", "pipe", "pipe"] }));
   const send = (obj: unknown) => {
     if (!child.stdin.destroyed) child.stdin.write(JSON.stringify(obj) + "\n");
   };
