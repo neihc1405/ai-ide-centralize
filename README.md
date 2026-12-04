@@ -1,7 +1,18 @@
-# ai-centralize (v0.4)
+# ai-centralize (v0.6)
 
-CLI chat trong terminal, chọn được model của **Claude** và **Gemini**, có chế độ **orchestrator**:
-model mạnh lập kế hoạch, model trung bình thực thi từng bước để tiết kiệm token.
+CLI chat trong terminal kiểu Claude Code, chọn được model của **Claude** và **Gemini** (dùng hạn mức gói Pro, không API key):
+
+- **3 chế độ** (Shift+Tab): chat · **orchestrator** (model mạnh lập kế hoạch, model rẻ thực thi để tiết kiệm token) · **agent** (đọc/sửa file, chạy lệnh, có hỏi phép).
+- **Workspace** chat riêng: phiên, thư mục, ghi chú, model riêng cho từng dự án.
+- **Đổi model giữa chừng vẫn liền mạch**: model mới nhận tóm tắt chạy + tin gần nhất.
+- **Skill, plugin, marketplace** cùng định dạng Claude Code, chạy được với cả Gemini.
+- Output gọn: markdown có ngắt dòng, bảng vừa màn hình, orchestrator thu gọn (Ctrl+O để xem chi tiết).
+- Cài/cập nhật một dòng trên macOS, Linux, Windows.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/install.sh | bash
+aic
+```
 
 ## Xác thực: chỉ dùng hạn mức gói đã mua
 
@@ -33,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/in
 irm https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/install.ps1 | iex
 ```
 
-Repo đang **riêng tư** thì link raw ở trên trả 404. Khi đó cài qua git (đã đăng nhập GitHub, ví dụ `gh auth login`):
+Hoặc cài từ bản clone (ví dụ khi dùng fork riêng tư):
 
 ```bash
 git clone https://github.com/neihc1405/ai-ide-centralize.git /tmp/aic && bash /tmp/aic/install.sh
@@ -67,8 +78,9 @@ aic --model agy:gemini-4-carbon-low -p "viết regex email"
 aic --model claude:haiku -p "2+2?"
 aic --orch "viết script bash backup thư mục ~/code lên S3, kèm hướng dẫn"
 aic --mode agent -p "chạy test và sửa lỗi"   # agent; không có terminal thì mọi thao tác sửa bị từ chối
-aic -c                                       # tiếp tục phiên gần nhất trong thư mục này
+aic -c                                       # tiếp tục phiên gần nhất (của workspace hiện tại)
 aic -r                                       # chọn phiên cũ để mở lại
+aic -w shop-api -c                           # mở workspace shop-api, tiếp tục phiên gần nhất
 ```
 
 ## Ba chế độ (Shift+Tab để đổi)
@@ -86,10 +98,11 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 ## Phím tắt và cú pháp
 
 - `Esc` hoặc `Ctrl+C` khi đang trả lời: dừng. `Ctrl+C` khi đang gõ: xoá dòng; ở dòng trống bấm 2 lần để thoát.
+- `Shift+Tab`: đổi chế độ. `Ctrl+O`: mở chi tiết các bước orchestrator vừa chạy. `exit`, `quit`, `:q`, `Ctrl+D`: thoát.
 - `\` cuối dòng rồi Enter: viết tiếp dòng sau. `↑/↓`: lịch sử.
 - `@đường/dẫn`: đính kèm file hoặc thư mục (gợi ý tên file khi gõ).
 - `!lệnh`: chạy lệnh shell trong thư mục hiện tại, kết quả được gửi kèm câu hỏi tiếp theo.
-- Mỗi phiên tự lưu vào `~/.ai-centralize/sessions/`. `/resume` hoặc `aic -r` để mở lại, `aic -c` để tiếp tục phiên gần nhất.
+- Mỗi phiên tự lưu vào `~/.ai-centralize/sessions/` (theo workspace). `/resume` hoặc `aic -r` để mở lại, `aic -c` để tiếp tục phiên gần nhất.
 
 ## Lệnh trong REPL
 
@@ -100,9 +113,10 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 | `/executor` | Mở bộ chọn model thực thi |
 | `/model <provider:model>` | Chọn thẳng bằng tên, ví dụ `/executor agy:gemini-4-neon-high` |
 | `/models [claude\|agy]` | Liệt kê model |
-| `/mode chat\|orch` | Chuyển chat / orchestrator / agent |
+| `/mode chat\|orch\|agent` | Chuyển chat / orchestrator / agent |
 | `/permissions` | Quyền agent: hỏi trước khi sửa, hay tự sửa file |
-| `/resume`, `/compact`, `/context`, `/cost` | Mở lại phiên, tóm tắt hội thoại, xem ngữ cảnh, xem token |
+| `/resume [all]`, `/compact`, `/context`, `/cost` | Mở lại phiên, tóm tắt hội thoại, xem ngữ cảnh, xem token |
+| `/trace`, `/verbose on\|off` | Thời gian từng giai đoạn · hiện thêm token mỗi lượt |
 | `/orch <nhiệm vụ>` | Chạy 1 nhiệm vụ bằng orchestrator |
 | `/review on\|off` | Planner duyệt lại câu trả lời cuối |
 | `/skills`, `/tên-skill [yêu cầu]` | Xem, gọi, cài, tạo skill |
@@ -111,7 +125,8 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 | `/ws`, `/workspace` | Workspace: tạo, đổi, đổi tên, xoá, thư mục, ghi chú, model riêng |
 | `/expand` (hoặc Ctrl+O) | Mở/thu gọn chi tiết từng bước của lượt orchestrator vừa rồi |
 | `/update` | Cập nhật lên bản mới nhất |
-| `/status`, `/usage`, `/clear`, `/exit` | |
+| `/status`, `/usage`, `/clear`, `/help` | |
+| `/exit` (hoặc `exit`, `quit`, `:q`, Ctrl+D) | Thoát, lưu phiên |
 
 ## Workspace
 
@@ -185,22 +200,33 @@ Khi chạy, mỗi bước là một dòng cập nhật tại chỗ (○ chờ ·
 `⏺ Orchestrator · kế hoạch 3 bước · 19.6s · ctrl+o xem từng bước`, câu trả lời cuối hiện ngay bên dưới.
 Ctrl+O (hoặc `/expand`) mở màn hình chi tiết: kế hoạch, kết quả từng bước, có thể mở/thu gọn từng mục (Enter, `a` = tất cả, `q` đóng).
 
-
-1. **Planner** (mặc định `claude:claude-opus-5-5`) nhận nhiệm vụ, trả về kế hoạch JSON 1–6 bước.
-2. **Executor** (mặc định `agy:gemini-4-carbon-low`) chạy lần lượt từng bước, thấy kết quả các bước trước.
+1. **Planner** (mặc định `claude:claude-opus-5-5`) nhận nhiệm vụ, trả về kế hoạch JSON 1–6 bước kèm ghi chú chung cho executor.
+2. **Executor** (mặc định `agy:gemini-4-carbon-low`) chạy lần lượt từng bước, thấy kết quả bước liền trước (nguyên văn) và các bước cũ hơn (rút gọn).
 3. Nếu nhiều bước, executor gộp thành câu trả lời cuối.
 4. Tuỳ chọn `/review on`: planner duyệt lại (tốn thêm token model mạnh).
 
+Preset có sẵn (`/orchestrator`): `tiet-kiem`, `chat-luong`, `chi-claude`, `chi-google`, hoặc tự tạo.
 Model mạnh chỉ đọc nhiệm vụ và viết kế hoạch ngắn, phần sinh nội dung dài do model rẻ làm, nên tốn ít hạn mức của model mạnh hơn. `/usage` cho thấy token theo từng model.
 
 ## Cấu trúc
 
 ```
+install.sh / .ps1    cài, cập nhật, gỡ (macOS/Linux, Windows)
 src/
   cli.ts             REPL, lệnh, chế độ một lần
+  lineinput.ts       ô nhập có gợi ý khi gõ (/ lệnh, @ file), Ctrl+O
   picker.ts          bộ chọn bằng phím mũi tên
   orchestrator.ts    planner → executor → tổng hợp → duyệt
+  liveblock.ts       khối tiến trình cập nhật tại chỗ, thu gọn khi xong
+  viewer.ts          màn hình chi tiết mở/thu gọn (Ctrl+O)
+  agent.ts           chế độ agent (claude -p, hỏi phép từng thao tác)
+  context.ts         tóm tắt chạy + chuyển giao ngữ cảnh khi đổi model
+  workspace.ts       workspace (~/.ai-centralize/workspaces.json)
+  session.ts         lưu/mở lại phiên
+  extensions.ts      skill, lệnh tuỳ chỉnh, plugin, marketplace
+  markdown.ts        hiển thị markdown theo luồng (ngắt dòng, bảng, code)
   config.ts          đọc/ghi ~/.ai-centralize/config.json
+  update.ts          aic update / uninstall, báo bản mới
   usage.ts           đếm token theo model
   providers/
     types.ts         interface Provider chung
@@ -217,5 +243,5 @@ Thêm nền tảng mới: viết class cài `Provider`, đăng ký trong `regist
 - **`agy`** (đã xác nhận với bản 1.5.24): gọi `agy -p "<prompt>" --model <tên>`, đọc text thuần. Mỗi lần gọi nạp khoảng 19 nghìn token ngữ cảnh và mất khoảng 13 giây, nên số token của `agy` trong `/usage` là ước lượng (~4 ký tự/token, cộng 19k). Đổi cách gọi bằng `AIC_AGY_ARGS` nếu cần.
 - `claude` và `agy` được tìm trong PATH, rồi trong `~/.local/bin`, nên không cần thêm vào PATH.
 - `agy models` có cả `gemini-pro-orchestrator` (`-neon`, `-argon`) và Claude Opus/Sonnet 5.5. Dùng `/models agy` để xem.
-- Backend `cli` không giữ phiên giữa các lần gọi: lịch sử được gộp vào prompt mỗi lượt. Mỗi lần gọi `claude -p` còn tốn vài nghìn token ngữ cảnh khởi động (hook, setting của bạn).
+- Backend `cli` không giữ phiên giữa các lần gọi: lịch sử (hoặc tóm tắt chạy + tin gần nhất khi hội thoại dài) được gộp vào prompt mỗi lượt. aic gọi `claude -p` với `--setting-sources project` để bỏ hook/plugin của bạn cho nhanh (bật lại bằng `AIC_CLAUDE_FULL=1`).
 - Tên `opus`, `sonnet`, `haiku` dùng được với backend `cli` của Claude.
