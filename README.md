@@ -17,13 +17,46 @@ CLI này **không dùng API key hay API credit**. Mỗi lượt gọi chạy bin
 CLI không đọc, copy hay dùng lại token của `claude`/`agy`. Lấy token OAuth của gói Pro
 để gọi API trực tiếp bị cả Anthropic và Google cấm. Chỉ dùng cho riêng bạn, tránh chạy vòng lặp tự động dài không người trông.
 
-## Cài và chạy
+## Cài đặt
+
+Cần **Node.js 20+** (nên có **git**). Thêm `claude` (gói Claude Pro) và/hoặc `agy` (gói Google AI Pro) đã đăng nhập.
+
+**macOS / Linux**
 
 ```bash
-npm install       # chỉ cài công cụ build, không có SDK API
-npm run build
-npm start                                # vào REPL
-npm link                                 # tuỳ chọn: có lệnh `aic` toàn cục
+curl -fsSL https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/install.sh | bash
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/install.ps1 | iex
+```
+
+Repo đang **riêng tư** thì link raw ở trên trả 404. Khi đó cài qua git (đã đăng nhập GitHub, ví dụ `gh auth login`):
+
+```bash
+git clone https://github.com/neihc1405/ai-ide-centralize.git /tmp/aic && bash /tmp/aic/install.sh
+# Windows: git clone https://github.com/neihc1405/ai-ide-centralize.git $env:TEMP\aic; & $env:TEMP\aic\install.ps1
+```
+
+Script kiểm tra Node, tải mã nguồn về `~/.ai-centralize/app` (Windows: `%LOCALAPPDATA%\ai-centralize\app`), build,
+tạo lệnh `aic` trong `~/.local/bin` (Windows: `%LOCALAPPDATA%\ai-centralize\bin\aic.cmd`), thêm vào PATH và báo nếu thiếu `claude`/`agy`.
+Mở terminal mới rồi gõ `aic`.
+
+| Việc | Lệnh |
+|---|---|
+| Cập nhật | `aic update` (hoặc `/update` trong REPL, hoặc chạy lại lệnh cài). `aic` tự báo khi có bản mới (kiểm tra ≤ 1 lần/ngày, tắt bằng `AIC_NO_UPDATE_CHECK=1`) |
+| Gỡ cài đặt | `aic uninstall` (thêm `--purge` để xoá cả cấu hình và lịch sử) |
+| Tuỳ chỉnh | `AIC_BRANCH`, `AIC_INSTALL_DIR`, `AIC_BIN_DIR`; `AIC_NO_MODIFY_PATH=1` để không sửa PATH |
+
+Cấu hình và phiên nằm ở `~/.ai-centralize`, không bị xoá khi cập nhật hay gỡ (trừ `--purge`).
+
+### Chạy từ mã nguồn (phát triển)
+
+```bash
+npm install && npm run build
+npm start                    # hoặc: node dist/cli.js
 ```
 
 Chạy một lần không vào REPL:
@@ -72,6 +105,7 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 | `/resume`, `/compact`, `/context`, `/cost` | Mở lại phiên, tóm tắt hội thoại, xem ngữ cảnh, xem token |
 | `/orch <nhiệm vụ>` | Chạy 1 nhiệm vụ bằng orchestrator |
 | `/review on\|off` | Planner duyệt lại câu trả lời cuối |
+| `/update` | Cập nhật lên bản mới nhất |
 | `/status`, `/usage`, `/clear`, `/exit` | |
 
 ## Chọn model

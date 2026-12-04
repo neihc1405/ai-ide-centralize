@@ -1,10 +1,10 @@
-# Cài / cập nhật / gỡ ai-centralize trên Windows (PowerShell 5.1+).
+﻿# Cài / cập nhật / gỡ ai-centralize trên Windows (PowerShell 5.1+).
 #
 #   Cài hoặc cập nhật:  irm https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/install.ps1 | iex
 #   Gỡ:                 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/install.ps1))) -Uninstall
 #   Gỡ cả cấu hình:     ... -Uninstall -Purge
 #
-# Biến môi trường (tuỳ chọn): AIC_REPO, AIC_BRANCH, AIC_INSTALL_DIR, AIC_BIN_DIR (xem install.sh).
+# Biến môi trường (tuỳ chọn): AIC_REPO, AIC_BRANCH, AIC_INSTALL_DIR, AIC_BIN_DIR, AIC_NO_MODIFY_PATH=1 (xem install.sh).
 param(
   [switch]$Uninstall,
   [switch]$Purge,
@@ -122,7 +122,9 @@ Ok (Join-Path $BinDir 'aic.cmd')
 # ---------- PATH ----------
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if (-not $userPath) { $userPath = '' }
-if (-not ($userPath.Split(';') | Where-Object { $_.TrimEnd('\') -ieq $BinDir.TrimEnd('\') })) {
+if ($env:AIC_NO_MODIFY_PATH -eq '1') {
+  Warn "Không sửa PATH (AIC_NO_MODIFY_PATH=1). Tự thêm $BinDir vào PATH."
+} elseif (-not ($userPath.Split(';') | Where-Object { $_.TrimEnd('\') -ieq $BinDir.TrimEnd('\') })) {
   [Environment]::SetEnvironmentVariable('Path', (($userPath.TrimEnd(';') + ";$BinDir").TrimStart(';')), 'User')
   Ok "đã thêm $BinDir vào PATH của người dùng"
   Warn 'Mở cửa sổ terminal mới để dùng lệnh aic.'

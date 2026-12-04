@@ -46,6 +46,7 @@ const COMMANDS: { name: string; args?: string; desc: string }[] = [
   { name: "/context", desc: "Ngữ cảnh đang dùng bao nhiêu token" },
   { name: "/cost", desc: "Token đã dùng theo từng model (như /usage)" },
   { name: "/clear", desc: "Bắt đầu hội thoại mới" },
+  { name: "/update", desc: "Cập nhật aic lên bản mới nhất" },
   { name: "/exit", desc: "Thoát" },
 ];
 
@@ -737,6 +738,12 @@ class App {
       case "context":
         out(this.contextReport() + "\n");
         break;
+      case "update":
+      case "upgrade": {
+        const code = runInstaller();
+        out(code === 0 ? c.green("Đã cập nhật. Thoát rồi mở lại aic để dùng bản mới.\n") : c.red("Cập nhật lỗi.\n"));
+        break;
+      }
       case "exit":
       case "quit":
       case "q":

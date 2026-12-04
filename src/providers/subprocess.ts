@@ -18,7 +18,8 @@ export function findCommand(cmd: string): string | undefined {
     "/opt/homebrew/bin",
     "/usr/local/bin",
   ];
-  const exts = process.platform === "win32" ? ["", ".exe", ".cmd"] : [""];
+  // Windows: ưu tiên .exe (file không đuôi thường là script sh của npm, không chạy được)
+  const exts = process.platform === "win32" ? [".exe", ".cmd", ""] : [""];
   for (const d of dirs) for (const e of exts) {
     const p = join(d, cmd + e);
     if (existsSync(p)) return p;

@@ -10,6 +10,7 @@
 #   AIC_BRANCH       nhánh (mặc định main)
 #   AIC_INSTALL_DIR  nơi đặt mã nguồn (mặc định ~/.ai-centralize/app)
 #   AIC_BIN_DIR      nơi đặt lệnh `aic` (mặc định ~/.local/bin)
+#   AIC_NO_MODIFY_PATH=1  không sửa file cấu hình shell
 set -euo pipefail
 
 REPO="${AIC_REPO:-https://github.com/neihc1405/ai-ide-centralize.git}"
@@ -133,7 +134,9 @@ if [ "$PATH_OK" = 0 ]; then
     fish) RC="" ;;
     *)    RC="$HOME/.profile" ;;
   esac
-  if [ -n "$RC" ]; then
+  if [ "${AIC_NO_MODIFY_PATH:-}" = 1 ]; then
+    warn "$BIN_DIR chưa có trong PATH. Thêm vào file cấu hình shell: $LINE"
+  elif [ -n "$RC" ]; then
     if ! grep -qsF "$LINE" "$RC"; then
       printf '\n# ai-centralize\n%s\n' "$LINE" >> "$RC"
       ok "đã thêm $BIN_DIR vào PATH trong $RC"
