@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import * as readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import { allPresets, BUILTIN_PRESETS, loadConfig, saveConfig, type Config, type OrchPreset } from "./config.js";
+import { allPresets, BUILTIN_PRESETS, loadConfig, saveConfig, STYLE_PROMPT, type Config, type OrchPreset, type Style } from "./config.js";
 import { readLine, type Suggestion } from "./lineinput.js";
 import { emitKeypressEvents } from "node:readline";
 import { spawn } from "node:child_process";
@@ -20,6 +20,12 @@ import { c, cols, fmtNum, fmtSec, out } from "./ui.js";
 import { UsageTracker } from "./usage.js";
 import { runAgentTurn, toolPreview, toolTitle, type Decision } from "./agent.js";
 import { runInstaller, updateNotice } from "./update.js";
+import {
+  buildInvocation, fetchSource, findSkillDirs, installPlugin, installSkillDirs, knownMarketplaces, listInvocables,
+  listPlugins, pluginSource, readMarketplace, removePlugin, removeSkill, scaffoldSkill, shortDesc, skillIndex,
+  type Invocable, type MarketEntry,
+} from "./extensions.js";
+import { readFileSync } from "node:fs";
 
 const SYSTEM_PROMPT = "Bạn là trợ lý lập trình trong terminal. Trả lời ngắn gọn, chính xác, dùng markdown khi cần.";
 
@@ -40,7 +46,10 @@ const COMMANDS: { name: string; args?: string; desc: string }[] = [
   { name: "/status", desc: "Xem cấu hình hiện tại" },
   { name: "/usage", desc: "Token đã dùng theo từng model" },
   { name: "/trace", desc: "Thời gian từng giai đoạn của lượt vừa rồi (tìm chỗ chậm)" },
-  { name: "/verbose", args: "on|off", desc: "Hiện cả kết quả từng bước của orchestrator" },
+  { name: "/verbose", args: "on|off", desc: "Hiện thêm: thời gian/token mỗi lượt, kết quả từng bước" },
+  { name: "/skills", args: "[add|new|remove|show] …", desc: "Xem, gọi, cài (GitHub/đường dẫn), tạo skill" },
+  { name: "/plugin", args: "[install|marketplace|enable|disable|update|remove] …", desc: "Cài và quản lý plugin, marketplace" },
+  { name: "/style", args: "[ngan|vua|chi-tiet]", desc: "Độ dài câu trả lời (mặc định: ngắn)" },
   { name: "/resume", desc: "Mở lại một phiên trò chuyện đã lưu" },
   { name: "/compact", desc: "Tóm tắt hội thoại để giảm ngữ cảnh" },
   { name: "/context", desc: "Ngữ cảnh đang dùng bao nhiêu token" },
@@ -57,6 +66,8 @@ const HELP =
 Phím tắt: Esc hoặc Ctrl+C khi đang trả lời = dừng · Ctrl+C khi đang gõ = xoá dòng, 2 lần ở dòng trống = thoát
   Shift+Tab = đổi chế độ: chat → orchestrator → agent (hỏi khi sửa) → agent (tự sửa file) · ↑/↓ = lịch sử · \ rồi Enter = xuống dòng
   @đường/dẫn = đính kèm file · !lệnh = chạy lệnh shell, kết quả đưa vào ngữ cảnh
+Skill/plugin: /tên-skill [yêu cầu] để gọi · /skills add owner/repo · /plugin install owner/repo
+  Dùng chung định dạng với Claude Code (SKILL.md, commands/*.md, .claude-plugin/); skill trong ~/.claude cũng dùng được.
 Chế độ agent: Claude đọc file, sửa code, chạy lệnh trong thư mục hiện tại; sửa file/chạy lệnh đều hỏi bạn trước.
 Lựa chọn được lưu vào ~/.ai-centralize/config.json.
 Tên model không có tiền tố sẽ được đoán (claude-*, opus/sonnet/haiku → claude; gemini-* → agy).`;
@@ -103,8 +114,8 @@ class App {
           : this.cfg.agentPerm === "edit"
             ? `${c.magenta("⏵⏵⏵")} agent · ${c.magenta("tự sửa file")} · ${this.agentModel()}`
             : `${c.cyan("⏵⏵⏵")} agent · ${c.cyan("hỏi trước khi sửa")} · ${this.agentModel()}`;
-    const ctx = this.history.length ? ` · ngữ cảnh ~${fmtNum(this.contextTokens())} token` : "";
-    return `  ${mode}${c.gray(ctx + " · shift+tab đổi chế độ · / lệnh · @ file · ! shell")}`;
+    const ctx = this.history.length ? ` · ~${fmtNum(this.contextTokens())} token` : "";
+    return `  ${mode}${c.gray(ctx + " · shift+tab đổi chế độ")}`;
   }
 
   /** Shift+Tab: chat → orchestrator → agent (hỏi) → agent (tự sửa file) → chat. */
@@ -178,6 +189,8 @@ class App {
       alwaysAllow: this.agentAllow,
       signal: this.abort?.signal,
       ask: (t, i) => this.askPermission(t, i),
+      system: [STYLE_PROMPT[this.cfg.style], skillIndex(this.exts())].filter(Boolean).join("\n\n"),
+      stats: this.cfg.verbose,
     });
     this.usage.add(model, res.usage);
     this.tracer.add({
@@ -287,7 +300,7 @@ class App {
   async runModel(phase: Phase, ref: ModelRef, req: ChatRequest): Promise<ChatResult> {
     const model = formatRef(ref);
     const show = phase.final || this.cfg.verbose;
-    const sp = new Spinner(phase.kind === "step" || phase.kind === "synth" || phase.kind === "review" ? phase.label : phase.label, model).start();
+    const sp = new Spinner(phase.spin ?? phase.label, model).start();
     const t0 = Date.now();
     let first: number | undefined;
     let chars = 0;
@@ -298,8 +311,7 @@ class App {
       if (show) {
         if (!md) {
           sp.clear();
-          out(`${c.orange("⏺")} ${c.bold(phase.label)} ${c.gray(`(${model})`)}\n`);
-          md = new MarkdownStream("  ");
+          md = this.answerStream(phase, model);
         }
         md.push(d);
       } else sp.set(`${fmtNum(chars)} ký tự`);
@@ -324,18 +336,57 @@ class App {
       outputTokens: res.usage.outputTokens,
       chars,
     });
-    const info = `${model} · ${fmtSec(wall)} · in ${fmtNum(res.usage.inputTokens)} · out ${fmtNum(res.usage.outputTokens)}`;
-    if (md) {
-      md.end();
-      out(c.gray(`  ⎿ ${info}`) + "\n");
-    } else if (show && res.text) {
+    const info = this.cfg.verbose
+      ? `${model} · ${fmtSec(wall)} · in ${fmtNum(res.usage.inputTokens)} · out ${fmtNum(res.usage.outputTokens)}`
+      : `${model} · ${fmtSec(wall)}`;
+    if (!md && show && res.text) {
       // provider không stream: hiện cả khối
       sp.clear();
-      out(`${c.orange("⏺")} ${c.bold(phase.label)} ${c.gray(`(${model})`)}\n`);
-      renderMarkdown(res.text, "  ");
-      out(c.gray(`  ⎿ ${info}`) + "\n");
+      md = this.answerStream(phase, model);
+      md.push(res.text);
+    }
+    if (md) {
+      md.end();
+      if (this.cfg.verbose) out(c.gray(`  ⎿ ${info}`) + "\n");
     } else sp.succeed(phase.label, info);
     return res;
+  }
+
+  /** Chỗ hiện câu trả lời: "⏺ chữ…" như Claude Code; có tiêu đề khi là một bước của orchestrator. */
+  answerStream(phase: Phase, model: string): MarkdownStream {
+    if (phase.header === false) return new MarkdownStream("  ", c.orange("⏺") + " ");
+    out(`${c.orange("⏺")} ${c.bold(phase.label)} ${c.gray(`(${model})`)}\n`);
+    return new MarkdownStream("  ");
+  }
+
+  /** Skill + lệnh tuỳ chỉnh + plugin (quét lại tối đa mỗi 5 giây). */
+  private extAt = 0;
+  private extList: Invocable[] = [];
+  exts(): Invocable[] {
+    if (Date.now() - this.extAt > 5000) {
+      try {
+        this.extList = listInvocables(this.cfg);
+      } catch {
+        this.extList = [];
+      }
+      this.extAt = Date.now();
+    }
+    return this.extList;
+  }
+  refreshExts(): void {
+    this.extAt = 0;
+  }
+
+  /** Gửi một prompt theo chế độ đang dùng. */
+  runByMode(text: string): Promise<void> {
+    return this.cfg.mode === "chat" ? this.chat(text) : this.cfg.mode === "agent" ? this.agent(text) : this.orchestrate(text);
+  }
+
+  /** Gọi skill hoặc lệnh tuỳ chỉnh: đưa nội dung vào prompt rồi chạy theo chế độ hiện tại. */
+  async invoke(it: Invocable, args: string): Promise<void> {
+    out(`\n${c.orange("⏺")} ${it.kind === "skill" ? "Skill" : "Lệnh"} ${c.bold(it.name)} ${c.gray(`(${it.origin})`)}\n`);
+    const prompt = buildInvocation(it, args, this.cfg.mode === "agent");
+    await this.withAbort(() => this.runByMode(prompt));
   }
 
   /** Tải sẵn danh sách model để gợi ý khi gõ. */
@@ -359,11 +410,19 @@ class App {
     const sp = line.indexOf(" ");
     if (sp < 0) {
       const q = line.toLowerCase();
-      return COMMANDS.filter((c) => c.name.startsWith(q)).map((c) => ({
+      const builtin = COMMANDS.filter((c) => c.name.startsWith(q)).map((c) => ({
         value: c.name + (c.args ? " " : ""),
         label: c.name + (c.args ? " " + c.args : ""),
         desc: c.desc,
       }));
+      const ext = this.exts()
+        .filter((i) => ("/" + i.name.toLowerCase()).startsWith(q) || (q.length > 2 && i.name.toLowerCase().includes(q.slice(1))))
+        .map((i) => ({
+          value: `/${i.name} `,
+          label: `/${i.name}`,
+          desc: `${i.kind === "skill" ? "skill" : "lệnh"} · ${shortDesc(i.description, 60)}`,
+        }));
+      return [...builtin, ...ext];
     }
     const cmd = line.slice(0, sp);
     const arg = line.slice(sp + 1).toLowerCase();
@@ -389,6 +448,27 @@ class App {
         return opts([["claude", "Claude Code"], ["agy", "Antigravity"]]);
       case "/orchestrator":
         return opts(Object.entries(allPresets(this.cfg)).map(([n, p]) => [n, `${p.planner} → ${p.executor}`]));
+      case "/style":
+        return opts([["ngan", "ngắn gọn (mặc định)"], ["vua", "vừa đủ"], ["chi-tiet", "chi tiết"]]);
+      case "/skills":
+        return opts([
+          ["add ", "cài từ GitHub (owner/repo) hoặc đường dẫn"],
+          ["new ", "tạo skill mới"],
+          ["show ", "xem nội dung skill"],
+          ["remove ", "xoá skill đã cài bằng aic"],
+          ...this.exts().filter((i) => i.kind === "skill").map((i): [string, string] => [i.name, shortDesc(i.description, 50)]),
+        ]);
+      case "/plugin":
+      case "/plugins":
+        return opts([
+          ["install ", "owner/repo · URL · đường dẫn · tên@marketplace"],
+          ["list", "plugin đã cài"],
+          ["marketplace ", "add | list | remove"],
+          ["enable ", "bật plugin"],
+          ["disable ", "tắt plugin"],
+          ["update ", "cập nhật plugin"],
+          ["remove ", "gỡ plugin"],
+        ]);
       default:
         return [];
     }
@@ -462,9 +542,9 @@ class App {
     this.history.push({ role: "user", content: this.prepare(input) });
     this.tracer.begin();
     try {
-      const res = await this.runModel({ kind: "step", label: "Trả lời", final: true }, r, {
+      const res = await this.runModel({ kind: "step", label: "Trả lời", final: true, header: false }, r, {
         model: r.model,
-        system: SYSTEM_PROMPT,
+        system: `${SYSTEM_PROMPT}\n${STYLE_PROMPT[this.cfg.style]}`,
         messages: this.history,
         signal: this.abort?.signal,
       });
@@ -489,20 +569,21 @@ class App {
       review: this.cfg.review,
       maxSteps: this.cfg.maxSteps,
       plannerNotes: this.cfg.plannerNotes,
+      context: STYLE_PROMPT[this.cfg.style],
       signal: this.abort?.signal,
       onPlan: (plan) => {
-        if (plan.goal) out(c.gray(`  ⎿ Mục tiêu: ${plan.goal}\n`));
-        for (const s of plan.steps) out(c.gray(`    ${s.id}. ${s.title}\n`));
+        if (plan.steps.length < 2) return;
+        plan.steps.forEach((s, i) => out(c.gray(`${i === 0 ? "  ⎿ " : "    "}${s.id}. ${s.title}\n`)));
       },
     });
-    if (res.review === "ok") out(`${c.green("⏺")} Planner duyệt: câu trả lời đạt yêu cầu\n`);
-    else if (res.review === "edited") {
+    if (res.review === "edited") {
       out(`${c.orange("⏺")} ${c.bold("Planner đã chỉnh lại câu trả lời")}\n`);
       renderMarkdown(res.answer, "  ");
     }
     this.history.push({ role: "user", content: task }, { role: "assistant", content: res.answer });
     this.save();
-    out(c.gray(`\n  Tổng ${fmtSec(this.tracer.totalMs())} · gõ /trace để xem từng giai đoạn\n`));
+    const tail = [res.review === "ok" ? "planner đã duyệt" : "", `tổng ${fmtSec(this.tracer.totalMs())}`, "/trace xem chi tiết"].filter(Boolean);
+    out(c.gray(`  ⎿ ${tail.join(" · ")}\n`));
   }
 
   applyPreset(name: string): string {
@@ -614,6 +695,353 @@ class App {
       return `Đã xoá preset ${n}` + (BUILTIN_PRESETS[n] ? " (preset có sẵn cùng tên vẫn còn)" : "");
     }
     return "";
+  }
+
+  // ───────────── skill ─────────────
+
+  async skillsCommand(arg: string): Promise<string> {
+    const [sub = "", ...restArr] = arg.split(/\s+/).filter(Boolean);
+    const rest = restArr.filter((a) => a !== "--project");
+    const project = restArr.includes("--project");
+    const skills = () => this.exts().filter((i) => i.kind === "skill");
+    switch (sub) {
+      case "add":
+      case "install":
+        if (!rest[0]) return c.yellow("Dùng /skills add <owner/repo[/đường/dẫn] | URL | đường dẫn> [tên-skill…] [--project]");
+        return this.skillsAdd(rest[0], rest.slice(1), project);
+      case "new":
+      case "create": {
+        const f = scaffoldSkill(rest.join("-") || "skill-moi", project);
+        this.refreshExts();
+        return `Đã tạo ${c.bold(f)}\n${c.gray("  Sửa description (model dựa vào đó) và phần hướng dẫn, rồi gọi bằng /" + f.split(/[\\/]/).slice(-2, -1)[0])}`;
+      }
+      case "remove":
+      case "rm":
+      case "uninstall": {
+        if (!rest[0]) return c.yellow("Dùng /skills remove <tên>");
+        const d = removeSkill(rest[0]);
+        this.refreshExts();
+        return d ? `Đã xoá skill ${rest[0]} (${d})` : c.yellow(`Không thấy skill ${rest[0]} do aic cài (skill của Claude Code/plugin không xoá ở đây).`);
+      }
+      case "show":
+      case "view": {
+        const it = skills().find((i) => i.name === rest[0]);
+        if (!it) return c.yellow(`Không thấy skill ${rest[0] ?? ""}`);
+        renderMarkdown(readFileSync(it.file, "utf8"), "  ");
+        return c.gray(`  ⎿ ${it.file}`);
+      }
+      case "list":
+      case "ls":
+        return this.skillsList();
+      case "":
+        if (!stdin.isTTY) return this.skillsList();
+        return this.skillsMenu();
+      default: {
+        const it = this.exts().find((i) => i.name === sub);
+        if (!it) return c.yellow(`Không thấy skill ${sub}. Gõ /skills để xem danh sách.`);
+        await this.invoke(it, rest.join(" "));
+        return "";
+      }
+    }
+  }
+
+  skillsList(): string {
+    const all = this.exts();
+    if (!all.length) return `Chưa có skill nào. Cài: ${c.bold("/skills add anthropics/skills")} · tạo: ${c.bold("/skills new <tên>")}`;
+    const groups = new Map<string, Invocable[]>();
+    for (const i of all) groups.set(i.origin, [...(groups.get(i.origin) ?? []), i]);
+    const w = Math.min(28, Math.max(...all.map((i) => i.name.length)) + 3);
+    const lines: string[] = [];
+    for (const [origin, items] of groups) {
+      lines.push(c.bold(origin) + c.gray(` · ${items.length}`));
+      for (const i of items)
+        lines.push(`  ${("/" + i.name).padEnd(w - 1)} ${c.gray((i.kind === "command" ? "lệnh · " : "") + shortDesc(i.description, Math.max(20, cols() - w - 12)))}`);
+    }
+    return lines.join("\n") + c.gray("\nGọi: /tên-skill [yêu cầu] · Cài thêm: /skills add owner/repo");
+  }
+
+  async skillsMenu(): Promise<string> {
+    const all = this.exts();
+    const v = await pick(
+      `Skill & lệnh (${all.length})`,
+      [
+        ...all.map((i) => ({ label: "/" + i.name, value: "use:" + i.name, hint: `${i.origin} · ${shortDesc(i.description, 60)}` })),
+        { label: "+ Cài skill từ GitHub / đường dẫn…", value: "add", hint: "ví dụ anthropics/skills" },
+        { label: "+ Tạo skill mới…", value: "new", hint: "tạo khung SKILL.md" },
+      ],
+      undefined,
+      { allowCustom: false },
+    );
+    if (!v) return "Giữ nguyên.";
+    if (v === "add") {
+      const src = await this.ask("Nguồn (owner/repo, URL GitHub hoặc đường dẫn)");
+      return src ? this.skillsAdd(src, [], false) : "Đã huỷ.";
+    }
+    if (v === "new") {
+      const n = await this.ask("Tên skill", "skill-moi");
+      return this.skillsCommand(`new ${n}`);
+    }
+    const it = all.find((i) => i.name === v.slice(4))!;
+    const removable = it.origin === "aic" || it.origin === "dự án";
+    const act = await pick(
+      "/" + it.name,
+      [
+        { label: "Dùng ngay", value: "run", hint: "nhập yêu cầu cho skill" },
+        { label: "Xem nội dung", value: "show", hint: it.file },
+        ...(removable && it.kind === "skill" ? [{ label: "Xoá", value: "rm", hint: "" }] : []),
+      ],
+      "run",
+      { allowCustom: false },
+    );
+    if (act === "show") return this.skillsCommand(`show ${it.name}`);
+    if (act === "rm") return this.skillsCommand(`remove ${it.name}`);
+    if (act === "run") {
+      const req = await this.ask("Yêu cầu (Enter để bỏ trống)");
+      await this.invoke(it, req);
+      return "";
+    }
+    return "Giữ nguyên.";
+  }
+
+  async skillsAdd(src: string, names: string[], project: boolean): Promise<string> {
+    out(c.gray(`  ⎿ Đang tải ${src}…\n`));
+    const f = fetchSource(src);
+    try {
+      let dirs = findSkillDirs(f.dir, 4);
+      if (!dirs.length) return c.yellow(`Không thấy SKILL.md nào trong ${f.label}. Nếu là plugin, dùng /plugin install ${src}`);
+      const nameOf = (d: string) => d.split(/[\\/]/).pop()!;
+      if (names.length) dirs = dirs.filter((d) => names.includes(nameOf(d)));
+      else if (dirs.length > 1 && stdin.isTTY) {
+        const v = await pick(
+          `${dirs.length} skill trong ${src}`,
+          [{ label: `Tất cả (${dirs.length})`, value: "*" }, ...dirs.map((d) => ({ label: nameOf(d), value: d }))],
+          undefined,
+          { allowCustom: false },
+        );
+        if (!v) return "Đã huỷ.";
+        if (v !== "*") dirs = [v];
+      }
+      if (!dirs.length) return c.yellow(`Không có skill tên ${names.join(", ")} trong ${src}`);
+      const done = installSkillDirs(dirs, project);
+      this.refreshExts();
+      return `${c.green("✓")} Đã cài ${done.length} skill${project ? " vào .aic/skills" : ""}: ${done.map((n) => c.bold("/" + n)).join(", ")}`;
+    } finally {
+      f.cleanup();
+    }
+  }
+
+  // ───────────── plugin ─────────────
+
+  async pluginCommand(arg: string): Promise<string> {
+    const [sub = "", ...rest] = arg.split(/\s+/).filter(Boolean);
+    const find = (n?: string) => listPlugins(this.cfg).find((p) => p.key === n || p.name === n);
+    switch (sub) {
+      case "install":
+      case "add":
+      case "i":
+        if (!rest[0]) return stdin.isTTY ? this.pluginBrowse() : c.yellow("Dùng /plugin install <owner/repo | URL | đường dẫn | tên@marketplace> [tên-plugin]");
+        return this.pluginInstall(rest[0], rest[1]);
+      case "list":
+      case "ls":
+        return this.pluginList();
+      case "enable":
+      case "disable": {
+        const p = find(rest[0]);
+        if (!p) return c.yellow(`Không thấy plugin ${rest[0] ?? ""}`);
+        this.cfg.plugins[p.key] = { enabled: sub === "enable" };
+        saveConfig(this.cfg);
+        this.refreshExts();
+        return `Plugin ${c.bold(p.name)} → ${sub === "enable" ? c.green("bật") : c.yellow("tắt")}`;
+      }
+      case "remove":
+      case "rm":
+      case "uninstall": {
+        const p = find(rest[0]);
+        if (!p) return c.yellow(`Không thấy plugin ${rest[0] ?? ""}`);
+        if (p.from === "claude") return c.yellow(`${p.name} là plugin của Claude Code: gỡ bằng claude (/plugin), hoặc tắt ở đây: /plugin disable ${p.name}`);
+        removePlugin(p.key);
+        delete this.cfg.plugins[p.key];
+        saveConfig(this.cfg);
+        this.refreshExts();
+        return `Đã gỡ plugin ${p.name}`;
+      }
+      case "update": {
+        const targets = rest[0] ? [find(rest[0])].filter(Boolean) : listPlugins(this.cfg).filter((p) => p.from === "aic");
+        if (!targets.length) return c.yellow("Không có plugin nào để cập nhật.");
+        const res: string[] = [];
+        for (const p of targets) {
+          const s = pluginSource(p!.key);
+          if (!s) {
+            res.push(c.yellow(`${p!.name}: ${p!.from === "claude" ? "cập nhật trong Claude Code" : "không rõ nguồn cài"}`));
+            continue;
+          }
+          res.push(await this.pluginInstall(s.source, s.entry));
+        }
+        return res.join("\n");
+      }
+      case "marketplace":
+      case "market":
+        return this.marketplaceCommand(rest);
+      case "":
+        if (!stdin.isTTY) return this.pluginList();
+        return this.pluginMenu();
+      default:
+        return c.yellow("Dùng /plugin [install|list|enable|disable|update|remove|marketplace] …");
+    }
+  }
+
+  pluginList(): string {
+    const ps = listPlugins(this.cfg);
+    if (!ps.length) return `Chưa có plugin nào. Cài: ${c.bold("/plugin install owner/repo")} · duyệt: ${c.bold("/plugin")}`;
+    return ps
+      .map(
+        (p) =>
+          `${p.enabled ? c.green("●") : c.gray("○")} ${c.bold(p.name)}${p.version ? c.gray(" v" + p.version) : ""}${p.from === "claude" ? c.gray(" (Claude Code)") : ""}` +
+          c.gray(` · ${p.skills.length} skill · ${p.commands.length} lệnh`) +
+          (p.unsupported.length ? c.gray(` · chưa hỗ trợ: ${p.unsupported.join(", ")}`) : "") +
+          (p.description ? `\n    ${c.gray(shortDesc(p.description, cols() - 8))}` : ""),
+      )
+      .join("\n");
+  }
+
+  async pluginMenu(): Promise<string> {
+    const ps = listPlugins(this.cfg);
+    const v = await pick(
+      "Plugin",
+      [
+        ...ps.map((p) => ({
+          label: `${p.enabled ? "●" : "○"} ${p.name}`,
+          value: "p:" + p.key,
+          hint: `${p.from === "claude" ? "Claude Code · " : ""}${p.skills.length} skill · ${p.commands.length} lệnh${p.enabled ? "" : " · đang tắt"}`,
+        })),
+        { label: "+ Duyệt marketplace…", value: "browse", hint: knownMarketplaces(this.cfg).map((m) => m.name).join(", ") },
+        { label: "+ Cài từ GitHub / đường dẫn…", value: "src", hint: "owner/repo, URL, thư mục" },
+        { label: "+ Thêm marketplace…", value: "mk", hint: "repo có .claude-plugin/marketplace.json" },
+      ],
+      undefined,
+      { allowCustom: false },
+    );
+    if (!v) return "Giữ nguyên.";
+    if (v === "browse") return this.pluginBrowse();
+    if (v === "src") {
+      const src = await this.ask("Nguồn plugin (owner/repo, URL hoặc đường dẫn)");
+      return src ? this.pluginInstall(src) : "Đã huỷ.";
+    }
+    if (v === "mk") {
+      const src = await this.ask("Nguồn marketplace (owner/repo, URL hoặc đường dẫn)");
+      return src ? this.marketplaceCommand(["add", src]) : "Đã huỷ.";
+    }
+    const p = ps.find((x) => x.key === v.slice(2))!;
+    const act = await pick(
+      p.name,
+      [
+        { label: p.enabled ? "Tắt" : "Bật", value: p.enabled ? "disable" : "enable", hint: "" },
+        { label: "Xem skill và lệnh", value: "show", hint: `${p.skills.length} skill · ${p.commands.length} lệnh` },
+        ...(p.from === "aic"
+          ? [
+              { label: "Cập nhật", value: "update", hint: "tải lại từ nguồn" },
+              { label: "Gỡ", value: "remove", hint: "" },
+            ]
+          : []),
+      ],
+      undefined,
+      { allowCustom: false },
+    );
+    if (!act) return "Giữ nguyên.";
+    if (act === "show")
+      return [...p.skills, ...p.commands].map((i) => `  /${i.name}  ${c.gray(shortDesc(i.description, cols() - i.name.length - 8))}`).join("\n") || "(trống)";
+    return this.pluginCommand(`${act} ${p.key}`);
+  }
+
+  /** Chọn marketplace rồi chọn plugin để cài. */
+  async pluginBrowse(): Promise<string> {
+    const mks = knownMarketplaces(this.cfg);
+    if (!mks.length) return `Chưa có marketplace. Thêm: ${c.bold("/plugin marketplace add anthropics/skills")}`;
+    const v =
+      mks.length === 1
+        ? mks[0]!.name
+        : await pick("Marketplace", mks.map((m) => ({ label: m.name, value: m.name, hint: (m.from === "claude" ? "Claude Code · " : "") + m.source })), undefined, { allowCustom: false });
+    if (!v) return "Đã huỷ.";
+    return this.pluginInstall(mks.find((m) => m.name === v)!.source);
+  }
+
+  /** Cài từ nguồn; nguồn là marketplace thì chọn plugin (hoặc lấy theo `entryName`). Hỗ trợ "tên@marketplace". */
+  async pluginInstall(src: string, entryName?: string): Promise<string> {
+    const at = src.match(/^([\w.-]+)@([\w.-]+)$/);
+    if (at) {
+      const mk = knownMarketplaces(this.cfg).find((m) => m.name === at[2]);
+      if (!mk) return c.yellow(`Không biết marketplace ${at[2]}. Thêm bằng /plugin marketplace add <nguồn>`);
+      return this.pluginInstall(mk.source, at[1]);
+    }
+    out(c.gray(`  ⎿ Đang tải ${src}…\n`));
+    const f = fetchSource(src);
+    try {
+      const mk = readMarketplace(f.dir);
+      let entries: MarketEntry[] | undefined;
+      if (mk) {
+        entries = mk.plugins;
+        if (entryName) entries = entries.filter((e) => e.name === entryName);
+        else if (stdin.isTTY) {
+          const installed = new Set(listPlugins(this.cfg).map((p) => p.name));
+          const v = await pick(
+            `${mk.name} · ${mk.plugins.length} plugin`,
+            mk.plugins.map((e) => ({ label: e.name + (installed.has(e.name) ? " ✓" : ""), value: e.name, hint: shortDesc(e.description, 70) })),
+            undefined,
+            { allowCustom: false },
+          );
+          if (!v) return "Đã huỷ.";
+          entries = entries.filter((e) => e.name === v);
+        } else {
+          return mk.plugins.map((e) => `  ${e.name.padEnd(24)} ${c.gray(shortDesc(e.description, 70))}`).join("\n") +
+            c.gray(`\nGõ /plugin install ${src} <tên>`);
+        }
+        if (!entries.length) return c.yellow(`Không có plugin ${entryName} trong ${mk.name}`);
+      }
+      const lines: string[] = [];
+      for (const e of entries ?? [undefined]) {
+        const { name, info } = installPlugin(f.dir, e ? `${src}#${e.name}` : src, e);
+        this.cfg.plugins[name] = { enabled: true };
+        lines.push(
+          `${c.green("✓")} Đã cài plugin ${c.bold(name)}: ${info.skills.length} skill, ${info.commands.length} lệnh` +
+            (info.unsupported.length ? c.gray(` (aic chưa dùng: ${info.unsupported.join(", ")})`) : "") +
+            ([...info.skills, ...info.commands].length
+              ? c.gray(`\n  ⎿ ${[...info.skills, ...info.commands].slice(0, 8).map((i) => "/" + i.name).join(" · ")}${info.skills.length + info.commands.length > 8 ? " …" : ""}`)
+              : ""),
+        );
+      }
+      saveConfig(this.cfg);
+      this.refreshExts();
+      return lines.join("\n");
+    } finally {
+      f.cleanup();
+    }
+  }
+
+  async marketplaceCommand(args: string[]): Promise<string> {
+    const [sub = "list", src] = args;
+    if (sub === "add") {
+      if (!src) return c.yellow("Dùng /plugin marketplace add <owner/repo | URL | đường dẫn>");
+      out(c.gray(`  ⎿ Đang kiểm tra ${src}…\n`));
+      const f = fetchSource(src);
+      try {
+        const mk = readMarketplace(f.dir);
+        if (!mk) return c.yellow(`${src} không có .claude-plugin/marketplace.json`);
+        this.cfg.marketplaces[mk.name] = /^[.~/]/.test(src) ? f.dir : src;
+        saveConfig(this.cfg);
+        return `${c.green("✓")} Đã thêm marketplace ${c.bold(mk.name)} (${mk.plugins.length} plugin) · cài: /plugin install <tên>@${mk.name}`;
+      } finally {
+        f.cleanup();
+      }
+    }
+    if (sub === "remove" || sub === "rm") {
+      if (!src || !this.cfg.marketplaces[src]) return c.yellow(`Không có marketplace ${src ?? ""} (do aic thêm)`);
+      delete this.cfg.marketplaces[src];
+      saveConfig(this.cfg);
+      return `Đã bỏ marketplace ${src}`;
+    }
+    const mks = knownMarketplaces(this.cfg);
+    if (!mks.length) return "Chưa có marketplace. Thêm: /plugin marketplace add anthropics/skills";
+    return mks.map((m) => `  ${c.bold(m.name.padEnd(28))} ${c.gray((m.from === "claude" ? "Claude Code · " : "") + m.source)}`).join("\n");
   }
 
   async handleCommand(line: string): Promise<boolean> {
@@ -738,6 +1166,35 @@ class App {
       case "context":
         out(this.contextReport() + "\n");
         break;
+      case "skills":
+      case "skill":
+        out((await this.skillsCommand(arg)) + "\n");
+        break;
+      case "plugin":
+      case "plugins":
+        out((await this.pluginCommand(arg)) + "\n");
+        break;
+      case "style": {
+        let v = arg;
+        if (!v && stdin.isTTY)
+          v =
+            (await pick(
+              "Độ dài câu trả lời",
+              [
+                { label: "Ngắn gọn", value: "ngan", hint: "đi thẳng vào ý chính (mặc định)" },
+                { label: "Vừa", value: "vua", hint: "đủ ý, có ví dụ khi cần" },
+                { label: "Chi tiết", value: "chi-tiet", hint: "giải thích đầy đủ" },
+              ],
+              this.cfg.style,
+              { allowCustom: false },
+            )) ?? "";
+        if (v === "ngan" || v === "vua" || v === "chi-tiet") {
+          this.cfg.style = v as Style;
+          saveConfig(this.cfg);
+          out(`Độ dài câu trả lời → ${v}\n`);
+        } else if (v) out(c.yellow("Dùng /style ngan | vua | chi-tiet\n"));
+        break;
+      }
       case "update":
       case "upgrade": {
         const code = runInstaller();
@@ -748,13 +1205,17 @@ class App {
       case "quit":
       case "q":
         return false;
-      default:
-        out(c.yellow(`Không rõ lệnh /${cmd}. Gõ /help.\n`));
+      default: {
+        const it = this.exts().find((i) => i.name === cmd);
+        if (it) await this.invoke(it, arg);
+        else out(c.yellow(`Không rõ lệnh /${cmd}. Gõ /help hoặc /skills.\n`));
+      }
     }
     return true;
   }
 
   async withAbort(fn: () => Promise<void>): Promise<void> {
+    if (stdout.isTTY) out("\n");
     this.abort = new AbortController();
     const ac = this.abort;
     // Esc / Ctrl+C để dừng; phím khác bị bỏ qua để không lẫn vào chữ đang hiện
@@ -798,9 +1259,7 @@ class App {
         return true;
       }
     }
-    await this.withAbort(() =>
-      this.cfg.mode === "chat" ? this.chat(line) : this.cfg.mode === "agent" ? this.agent(line) : this.orchestrate(line),
-    );
+    await this.withAbort(() => this.runByMode(line));
     return true;
   }
 }
@@ -815,7 +1274,7 @@ async function main() {
   const args = process.argv.slice(2);
 
   if (args.includes("-h") || args.includes("--help")) {
-    out(`Cách dùng: aic update | aic uninstall [--purge]
+    out(`Cách dùng: aic update | aic uninstall [--purge] | aic skills … | aic plugin …
        aic [-c | -r] [--model M] [--planner M] [--executor M] [--mode chat|orch|agent] [-p "câu hỏi" | --orch "nhiệm vụ"]
   -c, --continue   tiếp tục phiên gần nhất trong thư mục này
   -r, --resume     chọn phiên cũ để mở lại
@@ -826,6 +1285,13 @@ async function main() {
   // aic update · aic uninstall [--purge]  (giống claude update)
   if (args[0] === "update" || args[0] === "upgrade") process.exit(runInstaller());
   if (args[0] === "uninstall") process.exit(runInstaller({ uninstall: true, purge: args.includes("--purge") }));
+  // aic skills … · aic plugin … (giống claude plugin install …)
+  if (["skills", "skill", "plugin", "plugins"].includes(args[0] ?? "")) {
+    const cmd = args[0]!.startsWith("skill") ? "skills" : "plugin";
+    const r = cmd === "skills" ? await app.skillsCommand(args.slice(1).join(" ")) : await app.pluginCommand(args.slice(1).join(" "));
+    if (r) out(r + "\n");
+    return;
+  }
   if (args.includes("-v") || args.includes("--version")) {
     out(`ai-centralize ${VERSION}\n`);
     return;
@@ -903,7 +1369,7 @@ async function main() {
       prompt: multi.length ? c.gray("… ") : c.bold("> "),
       history,
       suggest: (l) => (multi.length ? [] : app.suggest(l)),
-      emptyHint: multi.length ? undefined : "  gõ câu hỏi · / lệnh · @ file · ! shell · \\ rồi Enter để xuống dòng",
+      emptyHint: multi.length ? undefined : "  / lệnh · /skills · @ file · ! shell · \\ rồi Enter để xuống dòng",
       status: () => app.statusLine(),
       onShiftTab: () => app.cycleMode(),
     });

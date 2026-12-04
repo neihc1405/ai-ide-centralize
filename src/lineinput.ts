@@ -57,14 +57,14 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
     const list = o.suggest(base).slice(0, 50);
     const lines: string[] = [c.gray("─".repeat(cols()))];
     if (o.status) lines.push(fit(o.status(), cols() - 1));
-    if (!line && o.emptyHint) lines.push(c.dim(o.emptyHint));
+    if (!line && o.emptyHint) lines.push(c.dim(fit(o.emptyHint, cols() - 1)));
     else if (list.length) {
       const start = Math.max(0, Math.min(sel, list.length - MAX_SHOWN));
       for (let i = start; i < Math.min(list.length, start + MAX_SHOWN); i++) {
         const s = list[i]!;
         const label = (s.label ?? s.value).padEnd(28);
         const desc = s.desc ? c.dim(s.desc) : "";
-        lines.push(i === sel ? c.cyan(`> ${label}`) + " " + desc : `  ${label} ${desc}`);
+        lines.push(fit(i === sel ? c.cyan(`> ${label}`) + " " + desc : `  ${label} ${desc}`, cols() - 1));
       }
       if (list.length > MAX_SHOWN) lines.push(c.dim(`  … ${list.length} gợi ý · Tab để chọn`));
       else if (sel < 0) lines.push(c.dim("  Tab để điền"));

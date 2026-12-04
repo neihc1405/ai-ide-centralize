@@ -31,6 +31,10 @@ export interface AgentTurnOptions {
   /** Tool đã được cho phép luôn trong phiên này. */
   alwaysAllow: Set<string>;
   signal?: AbortSignal;
+  /** Thêm vào system prompt (phong cách trả lời, danh sách skill). */
+  system?: string;
+  /** In dòng thời gian/token cuối lượt. */
+  stats?: boolean;
   /** Hỏi người dùng có cho phép không (hiện hộp chọn). */
   ask: (tool: string, input: any) => Promise<Decision>;
 }
@@ -117,7 +121,8 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
     "--model", o.model,
     "--permission-prompt-tool", "stdio",
     "--tools", AGENT_TOOLS.join(","),
-    "--append-system-prompt", "Trả lời người dùng bằng tiếng Việt, ngắn gọn. Thư mục làm việc là thư mục dự án của người dùng.",
+    "--append-system-prompt",
+    "Trả lời người dùng bằng tiếng Việt, ngắn gọn. Thư mục làm việc là thư mục dự án của người dùng." + (o.system ? "\n\n" + o.system : ""),
   ];
   if (!process.env.AIC_CLAUDE_FULL) args.push("--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands");
   if (o.resume) args.push("--resume", o.resume);
@@ -292,10 +297,11 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
   if (errorMsg) throw new Error(errorMsg);
   if (code !== 0 && !finalText) throw new Error(short(stderr.trim() || `claude thoát mã ${code}`, 400));
   const wallMs = Date.now() - t0;
-  out(
-    c.gray(
-      `  ⎿ ${o.model} · ${fmtSec(wallMs)} · ${tools} thao tác · in ${fmtNum(usage.inputTokens)} · out ${fmtNum(usage.outputTokens)}\n`,
-    ),
-  );
+  if (o.stats)
+    out(
+      c.gray(
+        `  ⎿ ${o.model} · ${fmtSec(wallMs)} · ${tools} thao tác · in ${fmtNum(usage.inputTokens)} · out ${fmtNum(usage.outputTokens)}\n`,
+      ),
+    );
   return { text: finalText, sessionId, usage, apiMs, wallMs, tools };
 }

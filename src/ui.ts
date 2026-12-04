@@ -71,3 +71,69 @@ export const cols = () => (process.stdout.columns && process.stdout.columns > 20
 /** "1234" → "1.2k" */
 export const fmtNum = (n: number) => (n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k" : String(n));
 export const fmtSec = (ms: number) => (ms / 1000).toFixed(1) + "s";
+
+const TOKEN_RE = /\x1b\[[0-9;?]*[A-Za-z]|[\s\S]/gu;
+
+/** Cắt chuỗi (giữ mã màu) thành phần đầu rộng ≤ w cột và phần còn lại. */
+export function splitWidth(s: string, w: number): [string, string] {
+  let head = "";
+  let width = 0;
+  let i = 0;
+  for (const m of s.matchAll(TOKEN_RE)) {
+    const t = m[0];
+    if (t.startsWith("\x1b[")) {
+      head += t;
+    } else {
+      const tw = displayWidth(t);
+      if (width + tw > w && width > 0) break;
+      head += t;
+      width += tw;
+    }
+    i = m.index! + t.length;
+  }
+  return [head, s.slice(i)];
+}
+
+/** Ngắt dòng theo từ cho vừa w cột (giữ mã màu, từ quá dài thì cắt cứng). */
+export function wrapText(s: string, w: number): string[] {
+  if (w < 8 || displayWidth(s) <= w) return [s];
+  const lines: string[] = [];
+  let cur = "";
+  let curW = 0;
+  for (const tok of s.split(/( +)/)) {
+    if (!tok) continue;
+    const tw = displayWidth(tok);
+    if (/^ +$/.test(tok)) {
+      if (curW === 0) continue;
+      if (curW + tw < w) {
+        cur += tok;
+        curW += tw;
+      } else {
+        lines.push(cur);
+        cur = "";
+        curW = 0;
+      }
+      continue;
+    }
+    if (curW + tw <= w) {
+      cur += tok;
+      curW += tw;
+      continue;
+    }
+    if (curW > 0) {
+      lines.push(cur.replace(/ +$/, ""));
+      cur = "";
+      curW = 0;
+    }
+    let t = tok;
+    while (displayWidth(t) > w) {
+      const [a, b] = splitWidth(t, w);
+      lines.push(a);
+      t = b;
+    }
+    cur = t;
+    curW = displayWidth(t);
+  }
+  if (cur || !lines.length) lines.push(cur.replace(/ +$/, ""));
+  return lines;
+}

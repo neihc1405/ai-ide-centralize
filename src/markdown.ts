@@ -1,4 +1,4 @@
-import { c, cols, displayWidth, isTTY, out } from "./ui.js";
+import { c, cols, displayWidth, isTTY, out, splitWidth, stripAnsi, wrapText } from "./ui.js";
 
 /** Định dạng inline: **đậm**, *nghiêng*, `code`, [chữ](link). */
 export function inline(s: string): string {
@@ -20,56 +20,96 @@ export function inline(s: string): string {
 const isTableLine = (l: string) => /^\s*\|.*\|\s*$/.test(l);
 const isSepLine = (l: string) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l);
 
-function renderTable(rows: string[]): string {
+/** Dòng đầu có tiền tố `first`, các dòng ngắt sau thụt bằng `rest` (thẳng hàng với chữ). */
+function hang(first: string, rest: string, text: string, width: number): string[] {
+  const lines = wrapText(text, Math.max(10, width - displayWidth(first)));
+  return lines.map((l, i) => (i === 0 ? first : rest) + l);
+}
+
+/**
+ * Bảng vừa màn hình: cột rộng quá thì co lại và ngắt chữ trong ô (không cắt mất chữ);
+ * quá nhiều cột thì chuyển sang dạng danh sách "tên cột: giá trị".
+ */
+function renderTable(rows: string[], width: number): string[] {
   const cells = rows
     .filter((r) => !isSepLine(r))
     .map((r) => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((x) => inline(x.trim())));
   const n = Math.max(...cells.map((r) => r.length));
-  const widths = Array.from({ length: n }, (_, i) => Math.max(1, ...cells.map((r) => displayWidth(r[i] ?? ""))));
-  // co cột nếu bảng rộng hơn màn hình
-  const maxTotal = cols() - (n * 3 + 1);
-  while (widths.reduce((a, b) => a + b, 0) > maxTotal && Math.max(...widths) > 8) {
-    const i = widths.indexOf(Math.max(...widths));
-    widths[i]!--;
+  for (const r of cells) while (r.length < n) r.push("");
+  const natural = Array.from({ length: n }, (_, i) => Math.max(1, ...cells.map((r) => displayWidth(r[i]!))));
+  const avail = width - (n * 3 + 1);
+  const MIN = 6;
+  const widths = natural.slice();
+  while (widths.reduce((a, b) => a + b, 0) > avail) {
+    const max = Math.max(...widths);
+    if (max <= MIN) break;
+    widths[widths.indexOf(max)]!--;
   }
-  const pad = (s: string, w: number) => {
-    const dw = displayWidth(s);
-    if (dw <= w) return s + " ".repeat(w - dw);
-    // cắt bớt (đơn giản, bỏ màu)
-    let plain = s.replace(/\x1b\[[0-9;]*m/g, "");
-    while (displayWidth(plain) > w - 1) plain = plain.slice(0, -1);
-    return plain + "…";
-  };
+  if (widths.reduce((a, b) => a + b, 0) > avail && cells.length > 1) {
+    // Dạng danh sách: mỗi hàng một khối.
+    const head = cells[0]!;
+    const outL: string[] = [];
+    for (const r of cells.slice(1)) {
+      outL.push(...hang(c.gray("▸ "), "  ", c.bold(stripAnsi(r[0]!)), width));
+      for (let i = 1; i < n; i++) if (r[i]) outL.push(...hang(`  ${c.gray(stripAnsi(head[i] ?? "") + ":")} `, "    ", r[i]!, width));
+    }
+    return outL;
+  }
+  const pad = (s: string, w: number) => s + " ".repeat(Math.max(0, w - displayWidth(s)));
   const line = (l: string, m: string, r: string) => c.gray(l + widths.map((w) => "─".repeat(w + 2)).join(m) + r);
-  const row = (r: string[], head = false) =>
-    c.gray("│") + widths.map((w, i) => " " + (head ? c.bold(pad(r[i] ?? "", w)) : pad(r[i] ?? "", w)) + " ").join(c.gray("│")) + c.gray("│");
-  const outLines = [line("┌", "┬", "┐"), row(cells[0] ?? [], true)];
-  if (cells.length > 1) outLines.push(line("├", "┼", "┤"));
-  for (const r of cells.slice(1)) outLines.push(row(r));
-  outLines.push(line("└", "┴", "┘"));
-  return outLines.join("\n");
+  let wrapped = false;
+  const rowLines = (r: string[], head: boolean) => {
+    const parts = r.map((cell, i) => wrapText(cell, widths[i]!));
+    const h = Math.max(...parts.map((p) => p.length));
+    if (h > 1 && !head) wrapped = true;
+    const res: string[] = [];
+    for (let k = 0; k < h; k++)
+      res.push(
+        c.gray("│") +
+          widths.map((w, i) => " " + (head ? c.bold(pad(parts[i]![k] ?? "", w)) : pad(parts[i]![k] ?? "", w)) + " ").join(c.gray("│")) +
+          c.gray("│"),
+      );
+    return res;
+  };
+  const headLines = rowLines(cells[0]!, true);
+  const body = cells.slice(1).map((r) => rowLines(r, false));
+  const outL = [line("┌", "┬", "┐"), ...headLines];
+  if (body.length) outL.push(line("├", "┼", "┤"));
+  body.forEach((b, i) => {
+    outL.push(...b);
+    if (wrapped && i < body.length - 1) outL.push(line("├", "┼", "┤"));
+  });
+  outL.push(line("└", "┴", "┘"));
+  return outL;
 }
 
-/** Hiển thị một dòng markdown (không phải bảng/code). */
-function renderLine(l: string): string {
-  if (!isTTY) return l;
+/** Hiển thị một dòng markdown (không phải bảng/code), đã ngắt dòng theo `width`. */
+function renderLine(l: string, width: number): string[] {
+  if (!isTTY) return [l];
   let m: RegExpMatchArray | null;
   if ((m = l.match(/^(#{1,6})\s+(.*)$/))) {
-    const t = inline(m[2]!);
-    return m[1]!.length === 1 ? c.bold(c.underline(t)) : c.bold(t);
+    const style = m[1]!.length === 1 ? (s: string) => c.bold(c.underline(s)) : c.bold;
+    return wrapText(inline(m[2]!), width).map(style);
   }
-  if (/^\s*(?:-\s*){3,}$|^\s*(?:\*\s*){3,}$|^\s*(?:_\s*){3,}$/.test(l)) return c.gray("─".repeat(Math.min(cols() - 2, 60)));
-  if ((m = l.match(/^(\s*)[-*+]\s+\[( |x|X)\]\s+(.*)$/))) return `${m[1]}${m[2] === " " ? "☐" : c.green("☑")} ${inline(m[3]!)}`;
-  if ((m = l.match(/^(\s*)[-*+]\s+(.*)$/))) return `${m[1]}${c.gray("•")} ${inline(m[2]!)}`;
-  if ((m = l.match(/^(\s*)(\d+)[.)]\s+(.*)$/))) return `${m[1]}${c.gray(m[2] + ".")} ${inline(m[3]!)}`;
-  if ((m = l.match(/^\s*>\s?(.*)$/))) return c.gray("▎ ") + c.italic(inline(m[1]!));
-  return inline(l);
+  if (/^\s*(?:-\s*){3,}$|^\s*(?:\*\s*){3,}$|^\s*(?:_\s*){3,}$/.test(l)) return [c.gray("─".repeat(Math.min(width, 60)))];
+  if ((m = l.match(/^(\s*)[-*+]\s+\[( |x|X)\]\s+(.*)$/))) {
+    const box = m[2] === " " ? "☐ " : c.green("☑ ");
+    return hang(m[1]! + box, m[1]! + "  ", inline(m[3]!), width);
+  }
+  if ((m = l.match(/^(\s*)[-*+]\s+(.*)$/))) return hang(`${m[1]}${c.gray("•")} `, m[1]! + "  ", inline(m[2]!), width);
+  if ((m = l.match(/^(\s*)(\d+)[.)]\s+(.*)$/))) {
+    const num = `${m[2]}. `;
+    return hang(m[1]! + c.gray(num), m[1]! + " ".repeat(num.length), inline(m[3]!), width);
+  }
+  if ((m = l.match(/^\s*>\s?(.*)$/))) return hang(c.gray("▎ "), c.gray("▎ "), c.italic(inline(m[1]!)), width);
+  const lead = l.match(/^\s*/)![0];
+  return hang(lead, lead, inline(l.slice(lead.length)), width);
 }
 
 /**
  * Hiển thị markdown theo luồng: chữ hiện ngay khi model đang viết,
- * mỗi dòng được vẽ lại có định dạng khi viết xong. Bảng hiện khi xong cả bảng,
- * code block có viền và hiện từng dòng.
+ * mỗi dòng được vẽ lại có định dạng (và ngắt dòng thẳng hàng) khi viết xong.
+ * Bảng hiện khi xong cả bảng, code block có viền. Nhiều dòng trống liên tiếp gộp thành một.
  */
 export class MarkdownStream {
   private buf = "";
@@ -78,11 +118,18 @@ export class MarkdownStream {
   private table: string[] = [];
   private indent: string;
   private rest: string;
+  private lastBlank = true;
+  /** Dòng trống chờ in: chỉ in khi còn nội dung phía sau (không để trống ở cuối câu trả lời). */
+  private pendingBlank = false;
 
   /** first: tiền tố cho dòng đầu tiên (ví dụ "⏺ "), các dòng sau dùng indent. */
   constructor(indent = "", first?: string) {
     this.rest = indent;
     this.indent = first ?? indent;
+  }
+
+  private width(): number {
+    return cols() - displayWidth(this.rest) - 1;
   }
 
   push(text: string): void {
@@ -104,7 +151,7 @@ export class MarkdownStream {
     }
     this.flushTable();
     if (this.inCode) {
-      this.write(c.gray("╰─"));
+      this.write([c.gray("╰─")]);
       this.inCode = false;
     }
   }
@@ -121,24 +168,38 @@ export class MarkdownStream {
 
   private showPartial(): void {
     if (!isTTY || this.table.length || !this.buf) return;
+    if (!this.inCode && !this.buf.trim()) return;
     // chỉ in thô phần mới; phần cũ đã có trên màn hình
     const add = this.buf.slice(this.partialShown.length);
     if (!add) return;
-    if (!this.partialShown) out(this.indent + (this.inCode ? c.gray("│ ") : ""));
-    out(this.inCode ? add : add);
+    if (!this.partialShown) {
+      this.flushBlank();
+      out(this.indent + (this.inCode ? c.gray("│ ") : ""));
+    }
+    out(add);
     this.partialShown = this.buf;
   }
 
-  private write(s: string): void {
-    out(s.split("\n").map((l, i) => (i === 0 ? this.indent : this.rest) + l).join("\n") + "\n");
-    this.indent = this.rest;
+  private flushBlank(): void {
+    if (!this.pendingBlank) return;
+    this.pendingBlank = false;
+    out("\n");
+  }
+
+  private write(lines: string[]): void {
+    this.flushBlank();
+    for (const l of lines) {
+      out(this.indent + l + "\n");
+      this.indent = this.rest;
+    }
   }
 
   private flushTable(): void {
     if (!this.table.length) return;
     const t = this.table;
     this.table = [];
-    this.write(renderTable(t));
+    this.write(renderTable(t, this.width()));
+    this.lastBlank = false;
   }
 
   private completeLine(line: string): void {
@@ -147,16 +208,25 @@ export class MarkdownStream {
       this.flushTable();
       if (!this.inCode) {
         const lang = line.trim().slice(3).trim();
-        this.write(c.gray("╭─" + (lang ? ` ${lang} ` : "")));
+        this.write([c.gray("╭─" + (lang ? ` ${lang} ` : ""))]);
         this.inCode = true;
       } else {
-        this.write(c.gray("╰─"));
+        this.write([c.gray("╰─")]);
         this.inCode = false;
       }
+      this.lastBlank = false;
       return;
     }
     if (this.inCode) {
-      this.write(c.gray("│ ") + c.cyan(line));
+      const w = this.width() - 2;
+      let rest = line.replace(/\t/g, "  ");
+      const parts: string[] = [];
+      do {
+        const [a, b] = splitWidth(rest, w);
+        parts.push(a);
+        rest = b;
+      } while (rest);
+      this.write(parts.map((p, i) => c.gray(i === 0 ? "│ " : "┆ ") + c.cyan(p)));
       return;
     }
     if (isTableLine(line)) {
@@ -164,13 +234,19 @@ export class MarkdownStream {
       return;
     }
     this.flushTable();
-    this.write(renderLine(line));
+    if (!line.trim()) {
+      if (!this.lastBlank) this.pendingBlank = true;
+      this.lastBlank = true;
+      return;
+    }
+    this.lastBlank = false;
+    this.write(renderLine(line.trimEnd(), this.width()));
   }
 }
 
 /** Hiển thị cả một đoạn markdown. */
-export function renderMarkdown(text: string, indent = ""): void {
-  const s = new MarkdownStream(indent);
-  s.push(text);
+export function renderMarkdown(text: string, indent = "", first?: string): void {
+  const s = new MarkdownStream(indent, first);
+  s.push(text.trim() + "\n");
   s.end();
 }

@@ -105,8 +105,36 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 | `/resume`, `/compact`, `/context`, `/cost` | Mở lại phiên, tóm tắt hội thoại, xem ngữ cảnh, xem token |
 | `/orch <nhiệm vụ>` | Chạy 1 nhiệm vụ bằng orchestrator |
 | `/review on\|off` | Planner duyệt lại câu trả lời cuối |
+| `/skills`, `/tên-skill [yêu cầu]` | Xem, gọi, cài, tạo skill |
+| `/plugin` | Cài/bật/tắt/cập nhật/gỡ plugin, duyệt marketplace |
+| `/style ngan\|vua\|chi-tiet` | Độ dài câu trả lời (mặc định ngắn) |
 | `/update` | Cập nhật lên bản mới nhất |
 | `/status`, `/usage`, `/clear`, `/exit` | |
+
+## Skill và plugin
+
+Dùng chung định dạng với Claude Code, nên skill/plugin viết cho Claude Code dùng được luôn, với **cả Claude lẫn Gemini (agy)**:
+nội dung skill được đưa vào prompt; ở chế độ agent, model tự đọc `SKILL.md` khi yêu cầu khớp mô tả (như Claude Code).
+
+```bash
+aic skills add anthropics/skills docx pdf        # cài skill từ GitHub (owner/repo[/đường/dẫn], URL, thư mục)
+aic skills new review-code                       # tạo khung ~/.ai-centralize/skills/review-code/SKILL.md
+aic plugin install anthropics/skills             # repo là marketplace → chọn plugin để cài
+aic plugin install example-skills@anthropic-agent-skills
+aic plugin marketplace add owner/repo
+aic plugin list | enable | disable | update | remove <tên>
+```
+
+Trong REPL: `/skills` (menu: dùng, xem, xoá, cài, tạo), `/plugin` (menu), gọi bằng `/tên-skill yêu cầu`, gõ `/` để thấy gợi ý.
+
+| Nguồn được đọc | |
+|---|---|
+| `~/.ai-centralize/skills/*/SKILL.md`, `.aic/skills/` (dự án; cài bằng `--project`) | skill |
+| `~/.ai-centralize/commands/*.md`, `.aic/commands/*.md` | lệnh tuỳ chỉnh (`$ARGUMENTS`, `$1`…) |
+| `~/.ai-centralize/plugins/<tên>` (`skills/`, `commands/`) | plugin |
+| `~/.claude/skills`, `~/.claude/commands`, `.claude/…`, plugin và marketplace đã cài trong Claude Code | dùng lại (tắt: `"claudeCompat": false` trong config) |
+
+Hooks, agents và MCP của plugin chưa được hỗ trợ (danh sách plugin ghi rõ phần nào bị bỏ qua).
 
 ## Chọn model
 

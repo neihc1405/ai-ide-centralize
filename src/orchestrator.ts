@@ -150,7 +150,7 @@ export async function runOrchestrated(
   const ctx = opts.context ? `\n\n${opts.context}` : "";
 
   // 1. Lập kế hoạch
-  const planRes = await run({ kind: "plan", label: "Lập kế hoạch", final: false }, planner, {
+  const planRes = await run({ kind: "plan", label: "Lập kế hoạch", spin: "Đang lập kế hoạch", final: false }, planner, {
     model: planner.model,
     system:
       PLANNER_SYSTEM.replace("{MAX}", String(maxSteps)).replace("{EXEC_CAP}", EXEC_CAP[tools]) +
@@ -179,7 +179,13 @@ export async function runOrchestrated(
   for (const step of plan.steps) {
     const prev = results.map((r, i) => `### Kết quả bước ${i + 1}: ${plan.steps[i]!.title}\n${clip(r, 8000)}`).join("\n\n");
     const res = await run(
-      { kind: "step", label: `Bước ${step.id}/${plan.steps.length}: ${step.title}`, final: direct },
+      {
+        kind: "step",
+        label: single ? step.title : `Bước ${step.id}/${plan.steps.length}: ${step.title}`,
+        spin: single ? "Đang thực hiện" : `Bước ${step.id}/${plan.steps.length}: ${step.title}`,
+        final: direct,
+        header: !single,
+      },
       executor,
       {
         model: executor.model,
@@ -203,7 +209,7 @@ export async function runOrchestrated(
   // 3. Tổng hợp (chỉ khi nhiều bước)
   let answer = single ? (results[0] ?? "") : results.map((r, i) => `## ${plan.steps[i]!.title}\n\n${r}`).join("\n\n");
   if (!direct) {
-    const syn = await run({ kind: "synth", label: "Tổng hợp câu trả lời", final: true }, executor, {
+    const syn = await run({ kind: "synth", label: "Tổng hợp câu trả lời", final: true, header: false }, executor, {
       model: executor.model,
       system: SYNTH_SYSTEM,
       messages: [
@@ -219,7 +225,7 @@ export async function runOrchestrated(
 
   // 4. Planner duyệt (tuỳ chọn): trả "OK" nếu đạt, nên chỉ tốn ít token ra.
   if (opts.review) {
-    const rev = await run({ kind: "review", label: "Duyệt câu trả lời", final: false }, planner, {
+    const rev = await run({ kind: "review", label: "Duyệt câu trả lời", spin: "Planner đang duyệt", final: false }, planner, {
       model: planner.model,
       system: REVIEW_SYSTEM,
       messages: [{ role: "user", content: `Yêu cầu: ${task}\n\nCâu trả lời:\n${answer}` }],

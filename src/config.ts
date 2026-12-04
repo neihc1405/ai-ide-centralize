@@ -48,7 +48,24 @@ export interface Config {
   verbose: boolean;
   /** Quyền chế độ agent. */
   agentPerm: AgentPerm;
+  /** Độ dài câu trả lời: ngan (mặc định) · vua · chi-tiet. */
+  style: Style;
+  /** Plugin đã cài: bật/tắt. Plugin của Claude Code có khoá "claude:<tên@marketplace>". */
+  plugins: Record<string, { enabled: boolean }>;
+  /** Marketplace plugin đã thêm: tên → nguồn (owner/repo, URL, đường dẫn). */
+  marketplaces: Record<string, string>;
+  /** Dùng lại skill, lệnh, plugin, marketplace đã có trong Claude Code (~/.claude, .claude/). */
+  claudeCompat: boolean;
 }
+
+export type Style = "ngan" | "vua" | "chi-tiet";
+export const STYLE_PROMPT: Record<Style, string> = {
+  ngan:
+    "Trả lời NGẮN GỌN: đi thẳng vào ý chính, không mở bài/kết bài, không nhắc lại câu hỏi, không tóm tắt lại cuối bài. " +
+    "Ưu tiên gạch đầu dòng ngắn; code chỉ phần cần thiết; chỉ viết dài khi người dùng yêu cầu.",
+  vua: "Trả lời gọn, đủ ý, có ví dụ khi cần.",
+  "chi-tiet": "Trả lời đầy đủ, giải thích chi tiết từng phần, kèm ví dụ.",
+};
 
 export const DEFAULT_CONFIG: Config = {
   model: "claude:claude-sonnet-5-5",
@@ -60,6 +77,10 @@ export const DEFAULT_CONFIG: Config = {
   presets: {},
   verbose: false,
   agentPerm: "ask",
+  style: "ngan",
+  plugins: {},
+  marketplaces: {},
+  claudeCompat: true,
 };
 
 export const CONFIG_DIR = process.env.AIC_HOME ?? join(homedir(), ".ai-centralize");
@@ -69,12 +90,12 @@ export function loadConfig(): Config {
   try {
     const raw = JSON.parse(readFileSync(CONFIG_FILE, "utf8"));
     const { backends: _ignored, ...rest } = raw;
-    const cfg: Config = { ...DEFAULT_CONFIG, ...rest };
+    const cfg: Config = { ...DEFAULT_CONFIG, plugins: {}, marketplaces: {}, presets: {}, ...rest };
     // đổi tiền tố cũ gemini: → agy:
     for (const k of ["model", "planner", "executor"] as const) cfg[k] = cfg[k].replace(/^gemini:/, "agy:");
     return cfg;
   } catch {
-    return { ...DEFAULT_CONFIG, presets: {} };
+    return { ...DEFAULT_CONFIG, presets: {}, plugins: {}, marketplaces: {} };
   }
 }
 
