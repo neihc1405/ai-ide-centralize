@@ -114,6 +114,7 @@ export class MarkdownStream {
   private partialShown = ""; // phần dòng dở dang đã in thô
   private partialPrefix = ""; // tiền tố đã in trước phần dở dang ("│ " trong code)
   private inCode = false;
+  private codeNo = 0;
   private table: string[] = [];
   private indent: string;
   private rest: string;
@@ -236,7 +237,8 @@ export class MarkdownStream {
         this.write([c.gray("╭─" + (lang ? ` ${lang} ` : ""))]);
         this.inCode = true;
       } else {
-        this.write([c.gray("╰─")]);
+        this.codeNo++;
+        this.write([c.gray(`╰─ chép: /copy code ${this.codeNo}`)]);
         this.inCode = false;
       }
       this.lastBlank = false;

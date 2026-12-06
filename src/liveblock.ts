@@ -1,4 +1,4 @@
-import { c, cols, fit, fmtSec, isTTY, out } from "./ui.js";
+import { live, c, cols, fit, fmtSec, isTTY, out } from "./ui.js";
 
 export type ItemState = "wait" | "run" | "done" | "fail";
 
@@ -86,6 +86,8 @@ export class LiveBlock {
       cols() - 1,
     );
     const lines = [head, ...this.items.map((it, i) => this.line(it, i === 0))];
+    const extra = live.status?.(cols() - 5);
+    if (extra) lines.push(fit(c.gray("    ") + extra, cols() - 1));
     this.erase();
     out(lines.join("\n") + "\n");
     this.drawn = lines.length;

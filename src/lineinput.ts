@@ -23,6 +23,12 @@ export interface LineInputOptions {
   prefill?: string;
   /** Sau khi Enter: thay ô nhập bằng dải "❯ câu hỏi" (mặc định có). */
   echo?: boolean;
+  /** Vẽ lại dòng trạng thái định kỳ (ms), ví dụ để đếm ngược giờ hồi hạn mức. */
+  refreshEvery?: number;
+  /** Đăng ký nhận báo thay đổi (hạn mức mới) để vẽ lại ngay; trả hàm huỷ. */
+  subscribe?: (cb: () => void) => () => void;
+  /** Gõ "?" ở ô trống: hiện bảng phím tắt này. */
+  shortcuts?: string[];
 }
 
 /** Kết quả đọc dòng: chữ, hoặc tín hiệu Ctrl+C / Ctrl+D / Ctrl+O. */
@@ -79,7 +85,17 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
     const lines: string[] = [c.gray("─".repeat(W()))];
     if (o.status) for (const s of o.status().split("\n")) lines.push(fit(s, w));
     if (histMode) lines.push(c.orange(fit(`  ctrl+r tìm lịch sử: "${base}" · Tab chọn · Esc thôi`, w)));
-    if (list.length && (line || histMode)) {
+    if (line === "?" && o.shortcuts?.length && !histMode) {
+      // bảng phím tắt 2 cột (1 cột khi hẹp)
+      const sc = o.shortcuts;
+      const colW = Math.max(...sc.map((x) => displayWidth(x))) + 3;
+      if (w >= colW * 2 + 2) {
+        const half = Math.ceil(sc.length / 2);
+        for (let i = 0; i < half; i++) lines.push(fit(c.gray("  " + (sc[i] ?? "").padEnd(colW) + (sc[i + half] ?? "")), w));
+      } else for (const x of sc) lines.push(fit(c.gray("  " + x), w));
+      lines.push(c.dim("  Xoá dấu ? để gõ tiếp"));
+    }
+    if (list.length && (line || histMode) && line !== "?") {
       const start = Math.max(0, Math.min(sel, list.length - MAX_SHOWN));
       for (let i = start; i < Math.min(list.length, start + MAX_SHOWN); i++) {
         const s = list[i]!;
@@ -199,6 +215,13 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
   };
   stdin.on("keypress", track);
 
+  // vẽ lại định kỳ / khi hạn mức đổi (chỉ khi không đang chọn gợi ý)
+  const repaint = () => {
+    if (!closed && tabIdx < 0) render();
+  };
+  const tick = o.refreshEvery ? setInterval(repaint, o.refreshEvery) : undefined;
+  const unsub = o.subscribe?.(() => setImmediate(repaint));
+
   let result: LineResult = { signal: "eof" };
   try {
     const p = rl.question(o.prompt);
@@ -222,6 +245,8 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
     result = { signal: signal ?? "eof" };
   } finally {
     closed = true;
+    if (tick) clearInterval(tick);
+    unsub?.();
     stdin.off("keypress", listener);
     stdin.off("keypress", track);
     rl.close();

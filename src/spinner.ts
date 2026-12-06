@@ -1,4 +1,4 @@
-import { c, cols, displayWidth, fmtNum, fmtSec, isTTY, out } from "./ui.js";
+import { c, cols, displayWidth, fmtNum, fmtSec, isTTY, live, out } from "./ui.js";
 
 const FRAMES = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
 
@@ -31,6 +31,7 @@ export class Spinner {
   private detail = "";
   private tokens = 0;
   private visible = false;
+  private twoLines = false;
 
   constructor(private label: string, private meta = "") {}
 
@@ -70,7 +71,8 @@ export class Spinner {
     if (!this.visible) return;
     this.visible = false;
     if (this.timer) clearInterval(this.timer);
-    out("\r\x1b[2K");
+    out(this.twoLines ? "\r\x1b[2K\n\x1b[2K\x1b[1A\r" : "\r\x1b[2K");
+    this.twoLines = false;
   }
 
   /** Giữ tên cũ cho tương thích. */
@@ -91,7 +93,12 @@ export class Spinner {
     const head = `${this.label}… `;
     const line = fit(`${head}(${info})`, cols() - 3);
     const colored = line.startsWith(head) ? c.orange(head) + c.gray(line.slice(head.length)) : c.orange(line);
-    out(`\r\x1b[2K${c.orange(FRAMES[this.frame]!)} ${colored}`);
+    // dòng phụ (hạn mức, token lượt này) ngay dưới spinner
+    const extra = live.status?.(cols() - 5);
+    if (extra) {
+      out(`\r\x1b[2K${c.orange(FRAMES[this.frame]!)} ${colored}\n\x1b[2K    ${extra}\x1b[1A\r`);
+      this.twoLines = true;
+    } else out(`\r\x1b[2K${c.orange(FRAMES[this.frame]!)} ${colored}`);
   }
 
   private finish(mark: string, text: string, info: string): void {

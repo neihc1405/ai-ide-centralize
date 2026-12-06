@@ -1,4 +1,4 @@
-# ai-centralize (v0.12)
+# ai-centralize (v0.13)
 
 CLI chat trong terminal kiểu Claude Code, chọn được model của **Claude** và **Gemini** (dùng hạn mức gói Pro, không API key):
 
@@ -33,38 +33,37 @@ CLI không đọc, copy hay dùng lại token của `claude`/`agy`. Lấy token 
 
 ## Cài đặt
 
-Cần **Node.js 20+** (nên có **git**). Thêm `claude` (gói Claude Pro) và/hoặc `agy` (gói Google AI Pro) đã đăng nhập.
+> Hướng dẫn đầy đủ (Node/git cho từng hệ điều hành, cài và đăng nhập `claude`/`agy`, PATH, gỡ lỗi, câu hỏi thường gặp): **[docs/INSTALL.md](docs/INSTALL.md)**.
 
-**macOS / Linux**
+**Cách nhanh:**
+
+1. Cài **Node.js 20 trở lên** và git:
+   - macOS: `brew install node git`
+   - Windows: `winget install OpenJS.NodeJS.LTS Git.Git`
+   - Linux: dùng nvm
+2. Cài và đăng nhập ít nhất một CLI:
+   - **Claude Code:** `curl -fsSL https://claude.ai/install.sh | bash`, rồi `claude auth login`.
+   - **Antigravity CLI:** cài theo hướng dẫn của Google, rồi chạy `agy` một lần để đăng nhập. Kiểm tra bằng `agy usage`.
+3. Cài aic:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/install.sh | bash   # macOS / Linux
 ```
-
-**Windows (PowerShell)**
 
 ```powershell
-irm https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/install.ps1 | iex          # Windows
 ```
 
-Hoặc cài từ bản clone (ví dụ khi dùng fork riêng tư):
-
-```bash
-git clone https://github.com/neihc1405/ai-ide-centralize.git /tmp/aic && bash /tmp/aic/install.sh
-# Windows: git clone https://github.com/neihc1405/ai-ide-centralize.git $env:TEMP\aic; & $env:TEMP\aic\install.ps1
-```
-
-Script kiểm tra Node, tải mã nguồn về `~/.ai-centralize/app` (Windows: `%LOCALAPPDATA%\ai-centralize\app`), build,
-tạo lệnh `aic` trong `~/.local/bin` (Windows: `%LOCALAPPDATA%\ai-centralize\bin\aic.cmd`), thêm vào PATH và báo nếu thiếu `claude`/`agy`.
-Mở terminal mới rồi gõ `aic`.
+4. Mở terminal mới, rồi chạy `aic --version` và `aic`. Trong aic, gõ `/doctor` để kiểm tra, `?` để xem phím tắt.
 
 | Việc | Lệnh |
 |---|---|
-| Cập nhật | `aic update` (hoặc `/update` trong REPL, hoặc chạy lại lệnh cài). `aic` tự báo khi có bản mới (kiểm tra ≤ 1 lần/ngày, tắt bằng `AIC_NO_UPDATE_CHECK=1`) |
-| Gỡ cài đặt | `aic uninstall` (thêm `--purge` để xoá cả cấu hình và lịch sử) |
-| Tuỳ chỉnh | `AIC_BRANCH`, `AIC_INSTALL_DIR`, `AIC_BIN_DIR`; `AIC_NO_MODIFY_PATH=1` để không sửa PATH |
+| Cập nhật | `aic update` (hoặc `/update`). aic tự báo khi có bản mới, tối đa 1 lần/ngày. Tắt bằng `AIC_NO_UPDATE_CHECK=1` |
+| Gỡ | `aic uninstall` (thêm `--purge` để xoá cả cấu hình và lịch sử) |
+| Cài từ bản clone | `git clone https://github.com/neihc1405/ai-ide-centralize.git && bash ai-ide-centralize/install.sh` |
+| Tuỳ chỉnh | `AIC_BRANCH`, `AIC_INSTALL_DIR`, `AIC_BIN_DIR`, `AIC_NO_MODIFY_PATH=1` |
 
-Cấu hình và phiên nằm ở `~/.ai-centralize`, không bị xoá khi cập nhật hay gỡ (trừ `--purge`).
+Cấu hình và phiên nằm ở `~/.ai-centralize`, không bị xoá khi cập nhật hay gỡ (trừ khi dùng `--purge`). Không cần API key: aic chỉ dùng gói đã đăng nhập.
 
 ### Chạy từ mã nguồn (phát triển)
 
@@ -108,26 +107,47 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 ## Giao diện và % hạn mức
 
 ```
- ▗▆▆▖   ai-centralize v0.7.0
-▐█▘▝█▌  claude:haiku → agy:gemini-4-carbon-low · orchestrator · Claude Pro + Google AI Pro
- ▝▀▀▘   ~/workspace/ai-centralize
+ ▗▆▆▖   ai-centralize v0.13.0  · Claude Pro + Google AI Pro
+▐█▘▝█▌  chế độ orchestrator · model claude:sonnet → agy:gemini-4-hydrogen-low
+ ▝▀▀▘   ~/code/shop-api · workspace default
 
-❯ viết hàm python kiểm tra số nguyên tố                         ← dải nền xám
-● Orchestrator · kế hoạch 1 bước · 4.0s · ctrl+o xem từng bước
-● …câu trả lời…
-✻ Đã nghiền ngẫm 21s · xong lúc 00:24
-──────────────────────────────────────────────────────────────
-❯ Hỏi gì đó · / lệnh · @ file · ! shell …
-──────────────────────────────────────────────────────────────
-  ⏵⏵ orchestrator · claude:haiku → agy:gemini-4-carbon-low (shift+tab đổi)
-  ▣ default · ~173 token · Claude 5h 60% · 7d 75% │ Gemini 5h 78% · 7d 12%
+  Gõ câu hỏi rồi Enter · / xem lệnh · @file đính kèm · shift+tab đổi chế độ · ? phím tắt · /usage live hạn mức
+
+❯ viết hàm python kiểm tra số nguyên tố kèm 3 test pytest        ← dải nền xám
+● Orchestrator · lead haiku · helper gemini-4-hydrogen-low · 18.5s · esc để dừng
+  ⎿ ✓ haiku: Tôi giao phần viết code cho helper.  out 487 · 5.2s
+    ✻ ↳ gemini-4-hydrogen-low: Viết file Python gồm hàm kiểm tra số nguyên tố…
+    lượt này: Claude ↑2.0k ↓487 │ Claude 5h 30% · 7d 88% │ Gemini 5h 80% · 7d 95%   ← cập nhật trong lúc chạy
+● ╭─ python
+  │ def is_prime(n: int) -> bool: …
+  ╰─ chép: /copy code 1
+✻ Đã xâu chuỗi 25s · xong lúc 15:55
+──────────────────────────────────────────────────────────────────────────────
+❯ Hỏi gì đó · / lệnh · @ file · ! shell · ? phím tắt
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ orchestrator · lead claude:haiku/sonnet (tự chọn) · helper agy:gemini-4-hydrogen-low · claude
+  ▣ default · ~228 token ngữ cảnh · lượt trước: Claude ↑2.9k+2.0k cache ↓626 · agy ↑5.1k+18k cache ↓…
+  Claude 5h ▰▰▱▱▱ 30% ⟳2g14p · 7d 88% │ Gemini 5h ▰▰▰▰▱ 80% ⟳2g16p · 7d 95%
 ```
 
-% hạn mức chỉ lấy từ dữ liệu CLI chính thức tự in ra, không đọc token, không gọi API:
-- **Claude**: event `rate_limit_event` trong `claude -p --output-format stream-json` (cập nhật sau mỗi lượt dùng Claude).
-- **Gemini / Claude-GPT qua agy**: `agy usage --json` (chạy nền lúc mở và sau mỗi lượt agy).
-- `/usage` hiện thanh %, giờ hồi lại của từng cửa sổ (5 giờ, tuần) và token đã dùng trong phiên. Số liệu gần nhất lưu ở `quota.json`.
-- Màu: xanh ≥ 50%, vàng ≥ 20%, đỏ < 20%.
+**Hạn mức theo thời gian thực** (0.13):
+- Dòng trạng thái hiện từng gói đang dùng: thanh 5 ô, % còn lại của cửa sổ 5 giờ, giờ hồi (`⟳2g14p`) và % tuần. Màu: xanh ≥ 50%, vàng ≥ 20%, đỏ < 20%. Terminal hẹp thì tự rút gọn.
+- **Claude** cập nhật ngay khi `claude` gửi `rate_limit_event` (mỗi lượt gọi Claude).
+- **Gemini** lấy từ `agy usage --json`:
+  - khi mở aic;
+  - mỗi 60 giây khi đang chờ nhập;
+  - ngay sau mỗi lượt gọi agy.
+
+  Ô nhập tự vẽ lại khi số liệu đổi, và mỗi 30 giây để đếm ngược giờ hồi.
+- Trong lúc model chạy, dưới spinner hoặc khối orchestrator có dòng **"lượt này"**: token đã dùng theo từng nền tảng (↑ vào, + cache, ↓ ra) và % hạn mức.
+- `/usage live` là bảng hạn mức kèm token của phiên, tự cập nhật mỗi giây. Bấm phím bất kỳ để thoát.
+- Tất cả chỉ lấy từ dữ liệu CLI chính thức tự in ra: không đọc token, không gọi API.
+
+**Giao diện khác:**
+- Gõ `?` ở ô trống, hoặc `/keys`, để xem bảng phím tắt.
+- Khối code có nhãn ngôn ngữ và lệnh chép (`/copy code n`).
+- Lỗi được báo ngắn bằng tiếng Việt kèm gợi ý sửa. Ví dụ `✗ CLI chưa đăng nhập…` rồi `↳ Claude: chạy claude rồi /login…`.
+- Terminal dưới 60 cột thì màn chào tự rút gọn.
 
 ## Phím tắt và cú pháp
 

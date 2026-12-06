@@ -28,8 +28,12 @@ export class Tracer {
     this.runStart = Date.now();
   }
 
+  /** Gọi sau mỗi lượt gọi model (app dùng để làm mới hạn mức ngay). */
+  onAdd?: (e: TraceEntry) => void;
+
   add(e: TraceEntry): void {
     this.last.push(e);
+    this.onAdd?.(e);
     try {
       mkdirSync(CONFIG_DIR, { recursive: true });
       appendFileSync(join(CONFIG_DIR, "trace.jsonl"), JSON.stringify({ at: new Date().toISOString(), ...e }) + "\n");

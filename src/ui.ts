@@ -20,6 +20,9 @@ export const c = {
 export const isTTY = Boolean(process.stdout.isTTY);
 export const out = (s: string) => process.stdout.write(s);
 
+/** Dòng phụ hiện dưới spinner/khối tiến trình khi model đang chạy (hạn mức, token lượt này). App gán. */
+export const live: { status?: (width: number) => string } = {};
+
 /** Bỏ mã màu ANSI. */
 export const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
 

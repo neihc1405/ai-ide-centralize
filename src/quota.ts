@@ -39,7 +39,21 @@ const store: Record<string, Quota> = (() => {
   }
 })();
 
+const listeners = new Set<() => void>();
+/** Theo dõi thay đổi hạn mức (để vẽ lại dòng trạng thái ngay). Trả hàm huỷ. */
+export function onQuotaChange(cb: () => void): () => void {
+  listeners.add(cb);
+  return () => listeners.delete(cb);
+}
+
 function persist(): void {
+  for (const cb of listeners) {
+    try {
+      cb();
+    } catch {
+      /* bỏ qua */
+    }
+  }
   try {
     writeFileSync(FILE, JSON.stringify(store, null, 2));
   } catch {
@@ -125,12 +139,49 @@ export function quotaBrief(key: string): string | undefined {
   return `${q.label} ${c.gray("5h")} ${pct(q.five)} ${c.gray("· 7d")} ${pct(q.week)}`;
 }
 
-/** Dòng hạn mức cho các model đang dùng (không trùng nhóm). */
-export function quotaLine(specs: string[]): string {
+/** Thanh nhỏ 5 ô: ▰▰▰▱▱. */
+const mini = (w?: QuotaWindow) => {
+  if (!w || w.disabled) return c.gray("▱▱▱▱▱");
+  const n = Math.max(0, Math.min(5, Math.round(w.left * 5)));
+  return pctColor(w.left)("▰".repeat(n)) + c.gray("▱".repeat(5 - n));
+};
+
+/** "2g10p", "35p", "3n4g": thời gian tới lúc hồi. */
+export function untilShort(ms?: number): string {
+  if (!ms) return "";
+  const d = ms - Date.now();
+  if (d <= 0) return "đã hồi";
+  const m = Math.floor(d / 60_000);
+  if (m < 60) return `${Math.max(1, m)}p`;
+  const h = Math.floor(m / 60);
+  return h >= 24 ? `${Math.floor(h / 24)}n${h % 24}g` : `${h}g${String(m % 60).padStart(2, "0")}p`;
+}
+
+const groupName = (k: string) => (k === "claude" ? "Claude" : k === "agy:gemini" ? "Gemini" : "agy Claude/GPT");
+
+/**
+ * Dòng hạn mức cho các model đang dùng (không trùng nhóm), tự gọn theo bề ngang:
+ *  rộng:  Claude 5h ▰▰▱▱▱ 35% ⟳2g10p · 7d 89% │ Gemini 5h ▰▰▰▰▰ 95% ⟳4g · 7d 95%
+ *  hẹp:   Claude 35%·89% │ Gemini 95%·95%
+ */
+export function quotaLine(specs: string[], width = 200): string {
   const keys = [...new Set(specs.map(quotaKey))];
-  return keys
-    .map((k) => quotaBrief(k) ?? `${k === "claude" ? "Claude" : k === "agy:gemini" ? "Gemini" : "agy Claude/GPT"} ${c.gray("chưa rõ")}`)
-    .join(c.gray(" │ "));
+  const full = (k: string) => {
+    const q = store[k];
+    if (!q) return `${groupName(k)} ${c.gray("chưa rõ")}`;
+    const r = q.five && !q.five.disabled ? untilShort(q.five.resetsAt) : "";
+    return `${q.label} ${c.gray("5h")} ${mini(q.five)} ${pct(q.five)}${r ? c.gray(" ⟳" + r) : ""} ${c.gray("· 7d")} ${pct(q.week)}`;
+  };
+  const brief = (k: string) => quotaBrief(k) ?? `${groupName(k)} ${c.gray("chưa rõ")}`;
+  const tiny = (k: string) => {
+    const q = store[k];
+    return q ? `${q.label} ${pct(q.five)}${c.gray("·")}${pct(q.week)}` : `${groupName(k)} ${c.gray("?")}`;
+  };
+  for (const f of [full, brief, tiny]) {
+    const s = keys.map(f).join(c.gray(" │ "));
+    if (s.replace(/\x1b\[[0-9;]*m/g, "").length <= width) return s;
+  }
+  return keys.map(tiny).join(c.gray(" │ "));
 }
 
 function until(ms?: number): string {
@@ -148,6 +199,9 @@ const bar = (w?: QuotaWindow) => {
   const n = Math.round(w.left * 20);
   return pctColor(w.left)("█".repeat(n)) + c.gray("░".repeat(20 - n));
 };
+
+/** Thời điểm cập nhật gần nhất của nhóm (ms), để hiện "cập nhật x phút trước". */
+export const quotaAt = (key: string) => store[key]?.at;
 
 /** Báo cáo cho /usage. */
 export function quotaReport(inUse: string[]): string {
