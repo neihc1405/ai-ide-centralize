@@ -237,3 +237,8 @@ export function quotaLeft(spec: string): number | undefined {
     .map((w) => w.left);
   return vals.length ? Math.min(...vals) : undefined;
 }
+
+/** Bản sao số liệu hạn mức (cho giao diện web): claude, agy:gemini, agy:3p. */
+export function quotaSnapshot(): Record<string, Quota> {
+  return JSON.parse(JSON.stringify(store));
+}

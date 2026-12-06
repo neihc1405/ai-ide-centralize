@@ -149,6 +149,41 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 - Lỗi được báo ngắn bằng tiếng Việt kèm gợi ý sửa. Ví dụ `✗ CLI chưa đăng nhập…` rồi `↳ Claude: chạy claude rồi /login…`.
 - Terminal dưới 60 cột thì màn chào tự rút gọn.
 
+## Giao diện web trên máy: `aic web` (0.14)
+
+```bash
+aic web                 # mở http://127.0.0.1:4545/?token=… trong trình duyệt
+aic web --port 5000     # đổi cổng (mặc định 4545, bận thì tự thử cổng kế tiếp)
+aic web --no-open       # không tự mở trình duyệt
+aic web -w ten-workspace
+```
+
+Web dùng cùng engine với CLI: cùng ba chế độ, cùng orchestrator/agent, cùng skill, cùng file phiên. Phiên chat trên web mở lại được bằng `aic -c` trong terminal, và ngược lại.
+
+Có trong giai đoạn 1:
+- Thanh bên: workspace, danh sách phiên (tìm, mở lại), nút **Phiên mới**, thanh hạn mức Claude/Gemini (5 giờ và tuần, đếm ngược giờ hồi).
+- Trả lời chạy dần theo luồng, có markdown: khối code kèm nút **Sao chép**, bảng.
+- Ô nhập: Enter gửi, Shift+Enter xuống dòng, gợi ý `/lệnh` và `@file`, `!lệnh shell`, ↑↓ lịch sử, Esc hoặc nút **Dừng**.
+- Chọn chế độ, model, effort, mức dùng Claude, quyền của agent ngay trên thanh trên.
+- Bước orchestrator thu gọn/mở được; token từng lượt theo nền tảng.
+- Hộp xin phép của agent: cho phép một lần / luôn cho phép trong phiên / lưu luật allow / từ chối (phím 1–4). Hộp duyệt kế hoạch ở plan mode.
+- Giao diện sáng/tối theo hệ thống; dùng được trên điện thoại.
+
+Ảnh chụp: [docs/web/](docs/web/).
+
+**Bảo mật:**
+- Mặc định chỉ nghe `127.0.0.1`: máy khác không vào được.
+- Mỗi lần chạy sinh một mã truy cập ngẫu nhiên in trong URL. Lần mở đầu tiên đổi mã thành cookie `HttpOnly; SameSite=Strict` rồi bỏ mã khỏi thanh địa chỉ. Thiếu mã thì trả 401.
+- Kiểm tra header `Host` và `Origin` của WebSocket để chặn trang web lạ (DNS rebinding, CSRF).
+- Web vẫn chỉ chạy `claude -p` / `agy -p` bằng gói đã đăng nhập, không có API key, không gọi thẳng HTTP tới nhà cung cấp.
+- **Đừng** mở ra Internet (`--host 0.0.0.0`, port-forward, ngrok…): ai có mã là điều khiển được agent trên máy bạn. Muốn dùng từ điện thoại thì đi qua [Tailscale](https://tailscale.com) hoặc SSH tunnel:
+
+```bash
+ssh -L 4545:127.0.0.1:4545 ban@may-cua-ban   # rồi mở http://127.0.0.1:4545/?token=… trên máy kia
+```
+
+Lệnh chưa có trên web (giai đoạn 2): `/rewind`, `/plugin`, `/init`, `/export`, `/doctor`, dán ảnh… Gõ vẫn được báo rõ.
+
 ## Phím tắt và cú pháp
 
 - `Esc` hoặc `Ctrl+C` khi đang trả lời: dừng. `Ctrl+C` khi đang gõ: xoá dòng; ở dòng trống bấm 2 lần để thoát.
@@ -450,7 +485,13 @@ Model mạnh chỉ đọc nhiệm vụ và viết kế hoạch ngắn, phần si
 ```
 install.sh / .ps1    cài, cập nhật, gỡ (macOS/Linux, Windows)
 src/
-  cli.ts             REPL, lệnh, chế độ một lần
+  cli.ts             REPL, lệnh, chế độ một lần (App = Engine + TerminalView)
+  engine.ts          lõi không phụ thuộc giao diện: phiên, chế độ, orchestrator, agent → phát EngineEvent
+  events.ts          kiểu sự kiện engine (dùng chung CLI và web)
+  termview.ts        vẽ sự kiện engine ra terminal
+  commands.ts        danh sách lệnh, system prompt, nhận diện việc đơn giản/phức tạp
+  web/server.ts      aic web: HTTP + WebSocket, mã truy cập, API phiên/file/lệnh
+  web/ws.ts          WebSocket tối giản (RFC 6455), không thêm thư viện
   lineinput.ts       ô nhập có gợi ý khi gõ (/ lệnh, @ file), Ctrl+O
   picker.ts          bộ chọn bằng phím mũi tên
   orchestrator.ts    planner → executor → tổng hợp → duyệt
@@ -477,6 +518,7 @@ src/
     agy-cli.ts       Antigravity qua `agy -p`, danh sách từ `agy models`
     subprocess.ts    chạy CLI con, gộp lịch sử thành prompt
     registry.ts      phân tích "provider:model"
+web/                 giao diện React + Vite, build ra dist/webui (npm run build)
 ```
 
 So sánh tính năng claude CLI / agy / aic và lý do chọn: [docs/feature-study.md](docs/feature-study.md).

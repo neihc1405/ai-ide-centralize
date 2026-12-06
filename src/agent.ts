@@ -4,7 +4,7 @@ import type { Usage } from "./providers/types.js";
 import { MarkdownStream } from "./markdown.js";
 import { Spinner } from "./spinner.js";
 import { noteClaudeRateLimit } from "./quota.js";
-import { c, cols, fit, fmtNum, fmtSec, isTTY, out, stripAnsi } from "./ui.js";
+import { c, cols, fit, fmtNum, fmtSec, isTTY as ttyOut, out as uiOut, stripAnsi } from "./ui.js";
 
 /**
  * Chế độ agent: Claude Code (`claude -p`, gói Claude Pro) đọc file, sửa code, chạy lệnh
@@ -53,7 +53,19 @@ export interface AgentTurnOptions {
   pluginDirs?: string[];
   /** Thư mục thêm ngoài thư mục làm việc (--add-dir). */
   addDirs?: string[];
+  /** Không vẽ gì ra terminal (giao diện web): chỉ phát sự kiện qua onEvent. */
+  quiet?: boolean;
+  /** Sự kiện của lượt agent (chữ, tool, danh sách việc) cho giao diện không phải terminal. */
+  onEvent?: (e: AgentEvent) => void;
 }
+
+/** Sự kiện của một lượt agent (dùng cho giao diện web). */
+export type AgentEvent =
+  | { type: "text"; delta: string }
+  | { type: "text-end" }
+  | { type: "tool"; id: string; name: string; title: string; state: "start" | "done" | "error"; output?: string; input?: any }
+  | { type: "todos"; items: { content: string; status: string; activeForm?: string }[] }
+  | { type: "status"; status: string };
 
 export interface AgentTurnResult {
   text: string;
@@ -191,7 +203,11 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
   };
 
   const t0 = Date.now();
-  let sp: Spinner | undefined = new Spinner("Đang làm", o.model).start();
+  const emit = (e: AgentEvent) => o.onEvent?.(e);
+  const out = (s: string) => {
+    if (!o.quiet) uiOut(s);
+  };
+  let sp: Spinner | undefined = o.quiet ? undefined : new Spinner("Đang làm", o.model).start();
   let md: MarkdownStream | undefined;
   let streamedThisMsg = false;
   let finalText = "";
@@ -214,6 +230,8 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
     showTodos(tasks);
   };
   const showTodos = (list: any[]) => {
+    if (Array.isArray(list))
+      emit({ type: "todos", items: list.filter((t) => t?.status !== "deleted").map((t) => ({ content: String(t?.content ?? ""), status: String(t?.status ?? "pending"), activeForm: t?.activeForm })) });
     const body = renderTodos(list);
     if (body) out(`${c.green("●")} ${c.bold("Danh sách việc")}\n${body}\n`);
   };
@@ -233,13 +251,17 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
   };
 
   const spin = (label = "Đang làm") => {
-    if (!sp) sp = new Spinner(label, o.model).start();
+    emit({ type: "status", status: label });
+    if (!sp && !o.quiet) sp = new Spinner(label, o.model).start();
   };
   const stopSpin = () => {
     sp?.clear();
     sp = undefined;
   };
+  let textOpen = false;
   const endText = () => {
+    if (textOpen) emit({ type: "text-end" });
+    textOpen = false;
     if (md) {
       md.end();
       md = undefined;
@@ -247,12 +269,14 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
   };
   const pushText = (d: string) => {
     flushCreated();
-    if (!md) {
+    if (!textOpen) {
       stopSpin();
       group = null;
-      md = new MarkdownStream("  ", "●" + " ");
+      textOpen = true;
+      if (!o.quiet) md = new MarkdownStream("  ", "●" + " ");
     }
-    md.push(d);
+    md?.push(d);
+    emit({ type: "text", delta: d });
     msgText += d;
   };
 
@@ -363,8 +387,9 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
             tools++;
             const title = toolTitle(b.name, b.input, o.cwd);
             pendingTools.set(b.id, { name: b.name, title });
+            emit({ type: "tool", id: b.id, name: b.name, title: stripAnsi(title), state: "start", input: b.input });
             const kind = GROUPABLE[b.name];
-            if (kind && isTTY) {
+            if (kind && ttyOut && !o.quiet) {
               group ??= { counts: {}, failed: 0, last: "", rows: 0, ids: new Set() };
               group.counts[kind] = (group.counts[kind] ?? 0) + 1;
               group.last = stripAnsi(title);
@@ -399,6 +424,7 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
               continue;
             }
             const body = plainText(b.content).trim();
+            emit({ type: "tool", id: b.tool_use_id, name: t?.name ?? "Tool", title: stripAnsi(t?.title ?? "Tool"), state: b.is_error ? "error" : "done", output: body.length > 20000 ? body.slice(0, 20000) + "\n…" : body });
             log.push({
               title: stripAnsi(t?.title ?? "Tool"),
               meta: b.is_error ? "lỗi" : undefined,
