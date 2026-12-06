@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import type { Model } from "../App";
 import type { Mode, State } from "../types";
 import { fmtNum } from "../run";
@@ -43,6 +44,26 @@ const MODES: { id: Mode; label: string; hint: string }[] = [
   { id: "agent", label: "Agent", hint: "Claude đọc/sửa file, chạy lệnh (có hỏi)" },
 ];
 
+export type MenuAction = "settings" | "perm" | "ws" | "skills" | "plugins" | "rewind" | "details" | "export" | "init" | "doctor" | "usage" | "help";
+
+/** Mục menu ⋯: [hành động, nhãn, tắt khi đang chạy]. */
+const MENU: ([MenuAction, string, boolean] | "-")[] = [
+  ["settings", "Cài đặt", false],
+  ["perm", "Quyền agent", false],
+  ["ws", "Workspace", false],
+  ["skills", "Skill & lệnh", false],
+  ["plugins", "Plugin & marketplace", false],
+  "-",
+  ["rewind", "Quay lại câu trước…", true],
+  ["details", "Chi tiết lượt cuối", false],
+  ["export", "Tải hội thoại (.md)", false],
+  "-",
+  ["init", "Tạo/cập nhật AIC.md", true],
+  ["doctor", "Kiểm tra môi trường", false],
+  ["usage", "Hạn mức & token", false],
+  ["help", "Lệnh & phím tắt", false],
+];
+
 export function TopBar(p: {
   state: State | null;
   models: Model[];
@@ -50,9 +71,29 @@ export function TopBar(p: {
   onToggleSidebar: () => void;
   setCfg: (key: string, value: string, role?: string) => void;
   onReloadModels: () => void;
+  onMenu: (action: MenuAction) => void;
 }) {
   const s = p.state;
   const busy = Boolean(s?.running);
+  const [menu, setMenu] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!menu) return;
+    const close = (e: MouseEvent) => {
+      if (!menuRef.current?.contains(e.target as Node)) setMenu(false);
+    };
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setMenu(false);
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [menu]);
+  const pick = (a: MenuAction) => {
+    setMenu(false);
+    p.onMenu(a);
+  };
   return (
     <header className="topbar">
       <button className="icon-btn" onClick={p.onToggleSidebar} aria-label="Thanh bên" title="Thanh bên">
@@ -107,6 +148,26 @@ export function TopBar(p: {
       )}
       <div className="top-right">
         {s && s.contextTokens > 0 && <span className="ctx" title="Ước lượng token ngữ cảnh của hội thoại">~{fmtNum(s.contextTokens)} token</span>}
+        <div className="menu-wrap" ref={menuRef}>
+          <button className="icon-btn" onClick={() => setMenu((v) => !v)} aria-haspopup="menu" aria-expanded={menu} aria-label="Thêm" title="Cài đặt, skill, plugin…">
+            ⋯
+          </button>
+          {menu && (
+            <ul className="menu" role="menu">
+              {MENU.map((m, i) =>
+                m === "-" ? (
+                  <li key={"sep" + i} className="sep" role="separator" />
+                ) : (
+                  <li key={m[0]} role="none">
+                    <button role="menuitem" disabled={busy && m[2]} onClick={() => pick(m[0])}>
+                      {m[1]}
+                    </button>
+                  </li>
+                ),
+              )}
+            </ul>
+          )}
+        </div>
         <span className={"dot " + p.status} title={p.status === "open" ? "Đã kết nối" : p.status === "connecting" ? "Đang kết nối…" : "Mất kết nối, đang thử lại…"} />
       </div>
     </header>

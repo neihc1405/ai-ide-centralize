@@ -181,6 +181,14 @@ export class Engine {
   // ───────────── phiên, cấu hình ─────────────
 
   private cpStore?: Checkpoints;
+  /** Ảnh gửi kèm câu hỏi kế tiếp (web dán/kéo ảnh vào). */
+  nextImages: string[] = [];
+  /** Ảnh của lượt đang chạy. */
+  turnImages: string[] = [];
+  /** Tin của người dùng để lưu vào lịch sử (kèm ảnh của lượt, nếu có). */
+  userMsg(content: string): ChatMessage {
+    return this.turnImages.length ? { role: "user", content, images: this.turnImages } : { role: "user", content };
+  }
   /** Điểm khôi phục của phiên hiện tại. */
   cps(): Checkpoints {
     if (!this.cpStore || this.cpStore.sid !== this.session.id) this.cpStore = new Checkpoints(this.session.id);
@@ -189,7 +197,11 @@ export class Engine {
 
   /** Gộp câu hỏi với file @ và kết quả lệnh !; báo file đã đính kèm. */
   prepare(input: string): string {
-    const { text, attached } = expandMentions(input);
+    const { text: t0, attached } = expandMentions(input);
+    let text = t0;
+    this.turnImages = this.nextImages;
+    this.nextImages = [];
+    if (this.turnImages.length) text += "\n\n" + this.turnImages.map((p) => `[Ảnh đính kèm: ${p}]`).join("\n");
     for (const a of attached) this.note(`⎿ Đính kèm ${a.path} (${a.lines} dòng${a.truncated ? ", đã cắt bớt" : ""})`);
     let full = text;
     if (this.pending.length) {
@@ -584,6 +596,7 @@ export class Engine {
 
   /** Chạy fn như một lượt: có thể dừng (stop()), phát turn-start/turn-end, bắt lỗi. Trả về ok. */
   async runTurn(fn: () => Promise<void>, prompt = ""): Promise<{ ok: boolean; aborted: boolean; error?: string; ms: number }> {
+    this.turnImages = [];
     const ac = (this.abort = new AbortController());
     const turnId = `t${++this.turnSeq}`;
     const t0 = Date.now();
@@ -758,9 +771,12 @@ export class Engine {
   async chat(input: string): Promise<void> {
     const r = this.ref(this.cfg.model);
     const label = formatRef(r);
-    this.history.push({ role: "user", content: this.prepare(input) });
+    const content = this.prepare(input);
+    this.history.push(this.turnImages.length ? { role: "user", content, images: this.turnImages } : { role: "user", content });
     try {
       const { h, switched, packet } = await this.handoff(label, this.history);
+      const lastMsg = h.messages[h.messages.length - 1];
+      if (this.turnImages.length && lastMsg && !lastMsg.images) h.messages[h.messages.length - 1] = { ...lastMsg, images: this.turnImages };
       this.tracer.begin();
       const system = [SYSTEM_PROMPT, stylePrompt(this.cfg.style), this.wsNotes(), switched ? HANDOFF_NOTE : "", packet].filter(Boolean).join("\n\n");
       const res = await this.runModel({ kind: "step", label: "Trả lời", final: true, header: false }, r, {
@@ -925,7 +941,8 @@ export class Engine {
       rules: this.cfg.permissions,
       onBeforeEdit: (p) => this.cps().backup(p),
       approvePlan: (p) => this.approvePlan(p),
-      addDirs: [...this.addDirs, ...(extra.addDirs ?? [])],
+      addDirs: [...this.addDirs, ...(extra.addDirs ?? []), ...new Set(this.turnImages.map((p) => dirname(p)))],
+      images: this.turnImages,
       pluginDirs: extra.pluginDirs,
       quiet: !this.agentInline,
       onEvent: (e) => {
@@ -961,7 +978,10 @@ export class Engine {
       if (m) addArtifact(this.ledger(), m[2]!, "agent đã sửa");
     }
     const actNote = acts.length ? `\n\n_(Agent đã thực hiện: ${[...new Set(acts)].slice(0, 12).join("; ")})_` : "";
-    this.history.push({ role: "user", content: prompt }, { role: "assistant", content: res.text + actNote, model: label });
+    this.history.push(
+      this.turnImages.length ? { role: "user", content: prompt, images: this.turnImages } : { role: "user", content: prompt },
+      { role: "assistant", content: res.text + actNote, model: label },
+    );
     this.session.agentUpto = this.history.length;
     this.afterTurn(label);
   }
@@ -1069,7 +1089,7 @@ export class Engine {
     if (!this.streamedFinal) this.emit({ type: "answer", text: res.answer });
     if (last && !last.pass && last.issues.length) this.note(`⎿ Người duyệt còn lưu ý: ${last.issues.slice(0, 2).join("; ")}`, "warn");
     saveRun(res.answer);
-    this.history.push({ role: "user", content: task }, { role: "assistant", content: res.answer, model: label });
+    this.history.push(this.userMsg(task), { role: "assistant", content: res.answer, model: label });
     this.afterTurn(label);
     if (this.cfg.verbose) this.note(`⎿ tổng ${fmtSec(this.tracer.totalMs())}`);
   }
@@ -1201,7 +1221,7 @@ export class Engine {
     this.emit({ type: "answer", text: answer });
     sections.push({ title: "Câu trả lời cuối", body: answer });
     this.lastRun = { title: `Orchestrator eco · ${task.replace(/\s+/g, " ").slice(0, 60)}`, sections };
-    this.history.push({ role: "user", content: task }, { role: "assistant", content: answer, model: label });
+    this.history.push(this.userMsg(task), { role: "assistant", content: answer, model: label });
     if (s.eco) s.eco.upto = this.history.length;
     this.afterTurn(label);
     if (this.cfg.verbose) this.note(`⎿ tổng ${fmtSec(this.tracer.totalMs())}`);
@@ -1493,7 +1513,7 @@ export class Engine {
     this.emit({ type: "answer", text: answer });
     sections.push({ title: "Câu trả lời cuối", body: answer });
     this.lastRun = { title: `Orchestrator · ${task.replace(/\s+/g, " ").slice(0, 60)}`, sections };
-    this.history.push({ role: "user", content: task }, { role: "assistant", content: answer, model: label });
+    this.history.push(this.userMsg(task), { role: "assistant", content: answer, model: label });
     if (sess.sessionId) s.lead = { id: sess.sessionId, model: pm, cwd: resume?.cwd ?? leadCwd(false), upto: this.history.length };
     this.afterTurn(label);
     if (this.cfg.verbose) this.note(`⎿ tổng ${fmtSec(this.tracer.totalMs())}`);

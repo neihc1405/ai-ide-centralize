@@ -5,6 +5,8 @@ export type Role = "user" | "assistant";
 export interface ChatMessage {
   role: Role;
   content: string;
+  /** Ảnh đính kèm (đường dẫn tuyệt đối trên máy), chỉ ở tin của người dùng. */
+  images?: string[];
   /** Model đã viết tin này (chỉ với tin của trợ lý). */
   model?: string;
 }

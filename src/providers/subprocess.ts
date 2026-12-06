@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -31,6 +32,21 @@ export function findCommand(cmd: string): string | undefined {
  * CLI gốc ở chế độ headless không giữ hội thoại giữa các lần gọi,
  * nên gộp lịch sử thành một prompt duy nhất.
  */
+/** Khối nội dung ảnh (base64) cho claude --input-format stream-json. */
+export function imageBlocks(paths: string[]): any[] {
+  const out: any[] = [];
+  for (const p of paths) {
+    try {
+      const ext = p.toLowerCase().split(".").pop() ?? "";
+      const media = ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "gif" ? "image/gif" : ext === "webp" ? "image/webp" : "image/png";
+      out.push({ type: "image", source: { type: "base64", media_type: media, data: readFileSync(p).toString("base64") } });
+    } catch {
+      /* ảnh đã bị xoá: bỏ qua */
+    }
+  }
+  return out;
+}
+
 export function flattenMessages(messages: ChatMessage[]): string {
   if (messages.length === 1) return messages[0]!.content;
   // ghi rõ model nào đã trả lời lượt nào: model mới biết đó là phần hội thoại nó tiếp nối

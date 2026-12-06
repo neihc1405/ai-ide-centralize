@@ -149,7 +149,7 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 - Lỗi được báo ngắn bằng tiếng Việt kèm gợi ý sửa. Ví dụ `✗ CLI chưa đăng nhập…` rồi `↳ Claude: chạy claude rồi /login…`.
 - Terminal dưới 60 cột thì màn chào tự rút gọn.
 
-## Giao diện web trên máy: `aic web` (0.14)
+## Giao diện web trên máy: `aic web` (0.14–0.15)
 
 ```bash
 aic web                 # mở http://127.0.0.1:4545/?token=… trong trình duyệt
@@ -169,6 +169,16 @@ Có trong giai đoạn 1:
 - Hộp xin phép của agent: cho phép một lần / luôn cho phép trong phiên / lưu luật allow / từ chối (phím 1–4). Hộp duyệt kế hoạch ở plan mode.
 - Giao diện sáng/tối theo hệ thống; dùng được trên điện thoại.
 
+Thêm trong giai đoạn 2 (0.15), web làm được gần như mọi việc của CLI:
+- **Đính kèm ảnh**: dán (Ctrl+V), kéo thả hoặc nút 📎. Hỗ trợ png/jpeg/gif/webp, tối đa 10MB. Claude nhận ảnh qua `--input-format stream-json`; agy đọc file ảnh qua `--add-dir`. Ảnh lưu ở `~/.ai-centralize/uploads/`.
+- **Xếp hàng tin**: đang trả lời vẫn gõ và gửi tiếp được. Tin được xếp hàng, tự gửi khi lượt trước xong, và bỏ được từng tin.
+- **Quay lại (↺ trên tin của bạn, hoặc `/rewind`)**: cắt hội thoại, trả các file agent đã sửa, hoặc cả hai. Câu hỏi cũ được điền lại vào ô nhập.
+- **Diff**: Edit/Write của agent hiện dạng diff kèm `+N −M`. Có **Chi tiết lượt cuối** (`/details`, `/expand`).
+- **Cài đặt** (menu ⋯ hoặc `/settings`): kiểu trả lời, duyệt, số vòng sửa, số bước, dự phòng, thông báo, ghi chú planner, add-dir. Có thêm tab quyền agent (chế độ + luật allow/deny), workspace (đổi, đổi tên, thư mục, ghi chú, xoá, tạo) và hooks.
+- **Skill & Plugin** (`/skills`, `/plugin`): tìm, dùng, xem, xoá và cài skill từ nguồn. Bật/tắt, cập nhật và gỡ plugin. Duyệt marketplace để cài `plugin@market`.
+- Các lệnh `/init`, `/export` (tải .md), `/copy [code n]`, `/doctor`, `/hooks`, `/notify` (thông báo trình duyệt khi tab ẩn), `/models`, `/keys`.
+- Những lệnh chỉ có ý nghĩa trong terminal (`/statusline`, `/update`, `/exit`) thì web báo rõ.
+
 Ảnh chụp: [docs/web/](docs/web/).
 
 **Bảo mật:**
@@ -182,7 +192,6 @@ Có trong giai đoạn 1:
 ssh -L 4545:127.0.0.1:4545 ban@may-cua-ban   # rồi mở http://127.0.0.1:4545/?token=… trên máy kia
 ```
 
-Lệnh chưa có trên web (giai đoạn 2): `/rewind`, `/plugin`, `/init`, `/export`, `/doctor`, dán ảnh… Gõ vẫn được báo rõ.
 
 ## Phím tắt và cú pháp
 
@@ -485,7 +494,8 @@ Model mạnh chỉ đọc nhiệm vụ và viết kế hoạch ngắn, phần si
 ```
 install.sh / .ps1    cài, cập nhật, gỡ (macOS/Linux, Windows)
 src/
-  cli.ts             REPL, lệnh, chế độ một lần (App = Engine + TerminalView)
+  cli.ts             REPL, chế độ một lần (App = Commands + giao diện terminal)
+  cmds.ts            lệnh quản lý dùng chung CLI và web: skills, plugin, workspace, rewind, init, export, doctor
   engine.ts          lõi không phụ thuộc giao diện: phiên, chế độ, orchestrator, agent → phát EngineEvent
   events.ts          kiểu sự kiện engine (dùng chung CLI và web)
   termview.ts        vẽ sự kiện engine ra terminal

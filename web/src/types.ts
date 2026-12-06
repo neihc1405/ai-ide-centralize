@@ -8,6 +8,7 @@ export interface Msg {
   role: "user" | "assistant";
   content: string;
   model?: string;
+  images?: string[];
 }
 
 export interface TurnTokens {
@@ -46,6 +47,8 @@ export interface State {
   effort: string | null;
   efforts: Partial<Record<"model" | "planner" | "executor" | "review", string>>;
   style: string;
+  notify: boolean;
+  notifyAfter: number;
   review: boolean;
   chatReview: string;
   workspace: { name: string; dir: string | null; notes: string | null };

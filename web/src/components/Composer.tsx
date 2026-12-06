@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
 import { api } from "../conn";
 import type { Command, State } from "../types";
 
@@ -8,9 +8,84 @@ interface Sug {
   desc: string;
 }
 
-/** Ô nhập: Enter gửi, Shift+Enter xuống dòng, gợi ý lệnh / và file @, nút Dừng khi đang chạy. */
-export function Composer(p: { running: boolean; disabled: boolean; commands: Command[]; onSend: (t: string) => void; onStop: () => void; state: State | null }) {
+export interface Attach {
+  id: number;
+  name: string;
+  url: string;
+  path?: string;
+  error?: string;
+}
+export interface Queued {
+  id: number;
+  text: string;
+  images: string[];
+}
+
+const IMG_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+let attachSeq = 0;
+
+/**
+ * Ô nhập: Enter gửi, Shift+Enter xuống dòng, gợi ý lệnh / và file @, dán/kéo ảnh, nút Dừng khi đang chạy.
+ * Gửi khi đang chạy: tin được xếp hàng (App gửi khi lượt xong).
+ */
+export function Composer(p: {
+  running: boolean;
+  disabled: boolean;
+  commands: Command[];
+  onSend: (t: string, images: string[]) => void;
+  onStop: () => void;
+  state: State | null;
+  onUpload: (name: string, mime: string, data: string) => Promise<string>;
+  queue: Queued[];
+  onUnqueue: (id: number) => void;
+  prefill?: { text: string; n: number };
+}) {
   const [text, setText] = useState("");
+  const [atts, setAtts] = useState<Attach[]>([]);
+  const [drag, setDrag] = useState(false);
+  const fileIn = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (p.prefill) {
+      setText(p.prefill.text);
+      requestAnimationFrame(() => ta.current?.focus());
+    }
+  }, [p.prefill]);
+
+  const addFiles = (files: File[]) => {
+    for (const f of files) {
+      if (!IMG_TYPES.includes(f.type)) continue;
+      const id = ++attachSeq;
+      const r = new FileReader();
+      r.onload = () => {
+        const url = String(r.result);
+        if (f.size > 10 * 1024 * 1024) {
+          setAtts((a) => [...a, { id, name: f.name, url, error: "lớn hơn 10 MB" }]);
+          return;
+        }
+        setAtts((a) => [...a, { id, name: f.name || "anh.png", url }]);
+        p.onUpload(f.name || "anh.png", f.type, url.slice(url.indexOf(",") + 1))
+          .then((path) => setAtts((a) => a.map((x) => (x.id === id ? { ...x, path } : x))))
+          .catch((e: Error) => setAtts((a) => a.map((x) => (x.id === id ? { ...x, error: e.message } : x))));
+      };
+      r.readAsDataURL(f);
+    }
+  };
+  const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = [...e.clipboardData.files].filter((f) => IMG_TYPES.includes(f.type));
+    if (files.length) {
+      e.preventDefault();
+      addFiles(files);
+    }
+  };
+  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    setDrag(false);
+    const files = [...e.dataTransfer.files].filter((f) => IMG_TYPES.includes(f.type));
+    if (files.length) {
+      e.preventDefault();
+      addFiles(files);
+    }
+  };
+  const uploading = atts.some((a) => !a.path && !a.error);
   const [sugs, setSugs] = useState<Sug[]>([]);
   const [sel, setSel] = useState(0);
   const [hist] = useState<string[]>(() => {
@@ -66,10 +141,11 @@ export function Composer(p: { running: boolean; disabled: boolean; commands: Com
   };
 
   const submit = () => {
-    const t = text.trim();
-    if (!t || p.disabled) return;
-    if (p.running && !t.startsWith("/")) return;
-    p.onSend(t);
+    const imgs = atts.filter((a) => a.path).map((a) => a.path!);
+    const t = text.trim() || (imgs.length ? "Xem ảnh đính kèm." : "");
+    if (!t || p.disabled || uploading) return;
+    p.onSend(t, imgs);
+    setAtts([]);
     if (hist[0] !== t) {
       hist.unshift(t);
       localStorage.setItem("aic-history", JSON.stringify(hist.slice(0, 200)));
@@ -148,7 +224,7 @@ export function Composer(p: { running: boolean; disabled: boolean; commands: Com
   const placeholder = p.disabled
     ? "Đang kết nối tới aic…"
     : p.running
-      ? "Đang trả lời… (Esc để dừng)"
+      ? "Đang trả lời… gõ tiếp để xếp hàng · Esc để dừng"
       : p.state?.mode === "agent"
         ? "Giao việc cho agent · / lệnh · @ file"
         : p.state?.mode === "orchestrator"
@@ -157,7 +233,48 @@ export function Composer(p: { running: boolean; disabled: boolean; commands: Com
 
   return (
     <div className="composer-wrap">
-      <div className="composer">
+      {p.queue.length > 0 && (
+        <ul className="queue" aria-label="Tin đang chờ gửi">
+          {p.queue.map((q, i) => (
+            <li key={q.id}>
+              <span className="muted small">{i === 0 ? "gửi tiếp theo" : `chờ ${i + 1}`}</span>
+              <span className="q-text">
+                {q.text}
+                {q.images.length ? ` · ${q.images.length} ảnh` : ""}
+              </span>
+              <button className="x" onClick={() => p.onUnqueue(q.id)} title="Bỏ khỏi hàng chờ" aria-label="Bỏ khỏi hàng chờ">
+                ×
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div
+        className={"composer" + (drag ? " drag" : "")}
+        onDragOver={(e) => {
+          if ([...e.dataTransfer.items].some((i) => i.kind === "file")) {
+            e.preventDefault();
+            setDrag(true);
+          }
+        }}
+        onDragLeave={() => setDrag(false)}
+        onDrop={onDrop}
+      >
+        {drag && <div className="drop-hint">Thả ảnh vào đây</div>}
+        {atts.length > 0 && (
+          <div className="atts">
+            {atts.map((a) => (
+              <div key={a.id} className={"att" + (a.error ? " bad" : a.path ? "" : " up")} title={a.error ? `${a.name}: ${a.error}` : a.name}>
+                <img src={a.url} alt={a.name} />
+                {!a.path && !a.error && <span className="spin" aria-hidden />}
+                {a.error && <span className="att-err">!</span>}
+                <button className="x" onClick={() => setAtts((l) => l.filter((x) => x.id !== a.id))} aria-label="Bỏ ảnh">
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         {sugs.length > 0 && (
           <ul className="sugs" role="listbox">
             {sugs.map((s, i) => (
@@ -189,17 +306,40 @@ export function Composer(p: { running: boolean; disabled: boolean; commands: Com
             compute(e.target.value, e.target.selectionStart ?? e.target.value.length);
           }}
           onKeyDown={onKey}
+          onPaste={onPaste}
           onBlur={() => setTimeout(() => setSugs([]), 150)}
           aria-label="Nhập câu hỏi"
         />
         <div className="composer-actions">
-          <span className="muted small hint">Enter gửi · Shift+Enter xuống dòng</span>
-          {p.running ? (
+          <button className="icon-btn attach" onClick={() => fileIn.current?.click()} title="Đính kèm ảnh (hoặc dán / kéo thả)" aria-label="Đính kèm ảnh" disabled={p.disabled}>
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden>
+              <path d="M21 11.5l-8.6 8.6a5.5 5.5 0 01-7.8-7.8l8.6-8.6a3.7 3.7 0 015.2 5.2l-8.6 8.6a1.8 1.8 0 01-2.6-2.6l7.9-7.9" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+            </svg>
+          </button>
+          <input
+            ref={fileIn}
+            type="file"
+            accept={IMG_TYPES.join(",")}
+            multiple
+            hidden
+            onChange={(e) => {
+              addFiles([...(e.target.files ?? [])]);
+              e.target.value = "";
+            }}
+          />
+          <span className="muted small hint">Enter gửi · Shift+Enter xuống dòng{uploading ? " · đang tải ảnh…" : ""}</span>
+          {p.running && (
             <button className="stop" onClick={p.onStop} title="Dừng (Esc)">
               <span className="sq" /> Dừng
             </button>
-          ) : (
-            <button className="send" onClick={submit} disabled={!text.trim() || p.disabled} title="Gửi (Enter)">
+          )}
+          {(!p.running || text.trim() || atts.length > 0) && (
+            <button
+              className="send"
+              onClick={submit}
+              disabled={(!text.trim() && !atts.some((a) => a.path)) || p.disabled || uploading}
+              title={p.running ? "Xếp hàng, gửi khi lượt xong" : "Gửi (Enter)"}
+            >
               ↑
             </button>
           )}

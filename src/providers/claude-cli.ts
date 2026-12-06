@@ -1,4 +1,4 @@
-import { findCommand, flattenMessages, runProcess } from "./subprocess.js";
+import { findCommand, flattenMessages, imageBlocks, runProcess } from "./subprocess.js";
 import type { ChatRequest, ChatResult, Provider, Usage } from "./types.js";
 import { noteClaudeRateLimit } from "../quota.js";
 
@@ -39,6 +39,10 @@ export class ClaudeCliProvider implements Provider {
       "--no-session-persistence",
     ];
     if (tools.length) args.push("--allowedTools", tools.join(","));
+    // Tin cuối có ảnh: gửi dạng stream-json (khối ảnh base64 + chữ), claude xem ảnh trực tiếp.
+    const imgs = req.messages[req.messages.length - 1]?.images ?? [];
+    const blocks = imgs.length ? imageBlocks(imgs) : [];
+    if (blocks.length) args.push("--input-format", "stream-json");
     if (req.effort) args.push("--effort", req.effort);
     if (mode === "edit") args.push("--permission-mode", "acceptEdits");
     // Bỏ hook, plugin, MCP và skill của cấu hình người dùng: mỗi lần gọi khởi động nhanh hơn
@@ -113,7 +117,9 @@ export class ClaudeCliProvider implements Provider {
     await runProcess({
       cmd: findCommand(this.bin) ?? this.bin,
       args,
-      stdin: flattenMessages(req.messages),
+      stdin: blocks.length
+        ? JSON.stringify({ type: "user", message: { role: "user", content: [...blocks, { type: "text", text: flattenMessages(req.messages) }] } }) + "\n"
+        : flattenMessages(req.messages),
       signal: req.signal,
       cwd,
       onStdout: (chunk) => {

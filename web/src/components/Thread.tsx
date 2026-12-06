@@ -57,19 +57,53 @@ function BlockView({ it }: { it: Extract<Item, { kind: "block" }> }) {
   );
 }
 
+/** Thay đổi của tool sửa file, dạng dòng +/- (Edit, MultiEdit, Write). */
+function toolDiff(name: string, input: any): string[] | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const lines = (s: unknown) => String(s ?? "").replace(/\n$/, "").split("\n");
+  const pair = (o: any) => [...lines(o.old_string).map((l) => "- " + l), ...lines(o.new_string).map((l) => "+ " + l)];
+  if (name === "Edit" && "new_string" in input) return pair(input);
+  if (name === "MultiEdit" && Array.isArray(input.edits)) return input.edits.flatMap((e: any, i: number) => [...(i ? ["  ⋯"] : []), ...pair(e)]);
+  if (name === "Write" && typeof input.content === "string") return lines(input.content).map((l) => "+ " + l);
+  return undefined;
+}
+
+function DiffView({ lines }: { lines: string[] }) {
+  const max = 400;
+  return (
+    <pre className="diff">
+      {lines.slice(0, max).map((l, i) => (
+        <div key={i} className={l.startsWith("+ ") ? "add" : l.startsWith("- ") ? "del" : "ctx"}>
+          {l}
+        </div>
+      ))}
+      {lines.length > max && <div className="ctx">… +{lines.length - max} dòng</div>}
+    </pre>
+  );
+}
+
 function ToolView({ it }: { it: Extract<Item, { kind: "tool" }> }) {
   const [open, setOpen] = useState(false);
   const m = it.title.match(/^(\w+)\(([\s\S]*)\)$/);
+  const diff = toolDiff(it.name, it.input);
+  const add = diff?.filter((l) => l.startsWith("+ ")).length ?? 0;
+  const del = diff?.filter((l) => l.startsWith("- ")).length ?? 0;
   return (
     <div className={"tool " + it.state}>
-      <button className="tool-head" onClick={() => setOpen((v) => !v)} aria-expanded={open} disabled={!it.output}>
+      <button className="tool-head" onClick={() => setOpen((v) => !v)} aria-expanded={open} disabled={!it.output && !diff}>
         {it.state === "start" ? <Spin /> : it.state === "error" ? <span className="ic bad">●</span> : <span className="ic ok">●</span>}
         <span className="tool-name">{m ? m[1] : it.name}</span>
         <code className="tool-arg">{m ? m[2] : ""}</code>
-        {it.output !== undefined && <span className="chev">{open ? "▾" : "▸"}</span>}
+        {diff && (
+          <span className="diffstat">
+            <span className="add">+{add}</span> <span className="del">−{del}</span>
+          </span>
+        )}
+        {(it.output !== undefined || diff) && <span className="chev">{open ? "▾" : "▸"}</span>}
       </button>
       {!open && it.output && <div className="tool-sum">⎿ {firstLine(it.output)}</div>}
-      {open && <pre className="tool-out">{it.output || "(không có kết quả)"}</pre>}
+      {open && diff && <DiffView lines={diff} />}
+      {open && it.output && !(diff && it.state === "done") && <pre className="tool-out">{it.output}</pre>}
     </div>
   );
 }
@@ -207,12 +241,35 @@ function RunView({ run }: { run: Run }) {
   );
 }
 
-function UserBubble({ text }: { text: string }) {
+const IMG_LINE = /\n*\[Ảnh đính kèm: [^\]\n]+\]/g;
+
+function UserBubble({ text, images, onRewind }: { text: string; images?: string[]; onRewind?: () => void }) {
+  text = text.replace(IMG_LINE, "").trimEnd();
   const long = text.length > 700 || text.split("\n").length > 14;
   const [open, setOpen] = useState(false);
+  const [zoom, setZoom] = useState<string | null>(null);
   return (
     <div className="user-row">
+      {onRewind && (
+        <button className="rewind-btn" onClick={onRewind} title="Quay lại trước câu này" aria-label="Quay lại trước câu này">
+          ↺
+        </button>
+      )}
       <div className={"bubble" + (long && !open ? " clipped" : "")}>
+        {images && images.length > 0 && (
+          <div className="bubble-imgs">
+            {images.map((p) => (
+              <button key={p} className="img-thumb" onClick={() => setZoom(p)} title="Xem ảnh">
+                <img src={`/api/upload?p=${encodeURIComponent(p)}`} alt="Ảnh đính kèm" loading="lazy" />
+              </button>
+            ))}
+          </div>
+        )}
+        {zoom && (
+          <div className="modal-scrim" onClick={() => setZoom(null)} role="dialog" aria-label="Ảnh">
+            <img className="img-zoom" src={`/api/upload?p=${encodeURIComponent(zoom)}`} alt="Ảnh đính kèm" />
+          </div>
+        )}
         {long && !open ? text.split("\n").slice(0, 8).join("\n").slice(0, 500) + "…" : text}
         {long && (
           <button className="link small more" onClick={() => setOpen((v) => !v)}>
@@ -322,6 +379,8 @@ export function Thread(p: {
   state: State | null;
   onAnswer: (id: string, v: string) => void;
   onSend: (t: string) => void;
+  onRewind: (turn: number) => void;
+  running: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -338,7 +397,13 @@ export function Thread(p: {
   const cardsAt = (n: number) => p.cards.filter((c) => c.after === n).map((c) => <Card key={"c" + c.id} c={c} />);
   rows.push(...cardsAt(0));
   shown.forEach((m, i) => {
-    rows.push(m.role === "user" ? <UserBubble key={"m" + i} text={m.content} /> : <AssistantMsg key={"m" + i} m={m} run={p.attached[`${p.sessionId}:${i}`]} />);
+    rows.push(
+      m.role === "user" ? (
+        <UserBubble key={"m" + i} text={m.content} images={m.images} onRewind={p.running ? undefined : () => p.onRewind(i)} />
+      ) : (
+        <AssistantMsg key={"m" + i} m={m} run={p.attached[`${p.sessionId}:${i}`]} />
+      ),
+    );
     rows.push(...cardsAt(i + 1));
   });
   const later = p.cards.filter((c) => c.after > shown.length);

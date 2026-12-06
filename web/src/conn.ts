@@ -5,6 +5,8 @@ export class Conn {
   private seq = 0;
   private closedByUser = false;
   onMessage?: (m: any) => void;
+  /** Yêu cầu đang chờ trả lời (theo reqId): server trả "data" hoặc "result". */
+  private waiters = new Map<number, { ok: (v: any) => void; err: (e: Error) => void }>();
   onStatus?: (s: "connecting" | "open" | "closed") => void;
 
   connect(): void {
@@ -16,11 +18,21 @@ export class Conn {
       this.onStatus?.("open");
     };
     ws.onmessage = (e) => {
+      let m: any;
       try {
-        this.onMessage?.(JSON.parse(String(e.data)));
+        m = JSON.parse(String(e.data));
       } catch {
-        /* bỏ */
+        return;
       }
+      const w = m.reqId !== undefined ? this.waiters.get(m.reqId) : undefined;
+      if (w && (m.type === "data" || m.type === "result")) {
+        this.waiters.delete(m.reqId);
+        if (m.type === "data") w.ok(m.data);
+        else if (m.ok) w.ok(m.text);
+        else w.err(new Error(m.text || "Lỗi"));
+        return;
+      }
+      this.onMessage?.(m);
     };
     ws.onclose = () => {
       this.onStatus?.("closed");
@@ -34,6 +46,18 @@ export class Conn {
     const reqId = ++this.seq;
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ ...msg, reqId }));
     return reqId;
+  }
+
+  /** Gửi và chờ trả lời (dữ liệu hoặc chữ). */
+  request<T = any>(msg: Record<string, unknown>, timeoutMs = 120_000): Promise<T> {
+    return new Promise<T>((ok, err) => {
+      if (this.ws?.readyState !== WebSocket.OPEN) return err(new Error("Mất kết nối tới aic"));
+      const id = this.send(msg);
+      this.waiters.set(id, { ok, err });
+      setTimeout(() => {
+        if (this.waiters.delete(id)) err(new Error("Quá thời gian chờ"));
+      }, timeoutMs);
+    });
   }
 
   close(): void {

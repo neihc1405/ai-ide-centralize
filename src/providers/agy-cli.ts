@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import { realpathSync } from "node:fs";
 import { findCommand, flattenMessages, runProcess } from "./subprocess.js";
 import type { ChatRequest, ChatResult, Provider, Totals, Usage } from "./types.js";
@@ -73,7 +74,12 @@ export class AgyCliProvider implements Provider {
   async chat(req: ChatRequest): Promise<ChatResult> {
     const mode = req.tools ?? "off";
     const cwd = mode === "off" ? undefined : (req.cwd ?? process.cwd());
-    const sys = [req.system, mode === "off" ? NO_TOOLS : FEW_TOOLS].filter(Boolean).join("\n\n");
+    const imgs = req.messages[req.messages.length - 1]?.images ?? [];
+    const sys = [
+      req.system,
+      mode === "off" ? NO_TOOLS : FEW_TOOLS,
+      imgs.length ? `Người dùng đính kèm ảnh: ${imgs.join(", ")}. Được phép dùng công cụ xem file để xem các ảnh này.` : "",
+    ].filter(Boolean).join("\n\n");
     const prompt = `${sys}\n\n${flattenMessages(req.messages)}`;
     const agyMode = mode === "edit" ? "accept-edits" : "plan";
     const args = this.argTemplate
@@ -84,6 +90,7 @@ export class AgyCliProvider implements Provider {
       );
     if (req.effort && !args.includes("--effort")) args.push("--effort", req.effort);
     if (req.resume) args.push("--conversation", req.resume);
+    for (const d of new Set(imgs.map((p) => dirname(p)))) args.push("--add-dir", d);
     let conv: string | undefined;
     let totals: Totals | undefined;
     const json = args.includes("stream-json");

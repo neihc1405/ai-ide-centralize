@@ -1,11 +1,12 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { extname, join, normalize, resolve as resolvePath } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { Engine, VERSION } from "../engine.js";
+import { VERSION } from "../engine.js";
+import { Commands } from "../cmds.js";
 import { acceptWs, type WsConn } from "./ws.js";
 import { listSessions, timeAgo, wsOf } from "../session.js";
 import { dirOk, slugWs, wsForDir } from "../workspace.js";
@@ -14,8 +15,8 @@ import { onQuotaChange, quotaReport, quotaSnapshot, refreshAgy } from "../quota.
 import { killChildren } from "../providers/subprocess.js";
 import { listFiles } from "../files.js";
 import { COMMANDS, fuzzyScore, modelHint, ROLE_NAME } from "../commands.js";
-import { allPresets, EFFORTS, type Effort, type EffortRole, type Mode } from "../config.js";
-import { shortDesc } from "../extensions.js";
+import { allPresets, CONFIG_DIR, EFFORTS, type Effort, type EffortRole, type Mode } from "../config.js";
+import { fetchSource, knownMarketplaces, listPlugins, readMarketplace, shortDesc } from "../extensions.js";
 import { customStyles } from "../styles.js";
 import { emptyLedger, dropEntry, ledgerMarkdown, pinConstraint } from "../ledger.js";
 import { friendlyError } from "../errors.js";
@@ -30,12 +31,28 @@ import type { EngineEvent } from "../events.js";
  * server đổi sang cookie HttpOnly; mọi API và WebSocket cần cookie đúng, Host đúng và (WebSocket) Origin đúng.
  */
 
-/** Lệnh / có trên web ở giai đoạn 1 (phần còn lại: dùng CLI). */
+/** Lệnh / có trên web (update/exit/statusline là việc của terminal). */
 const WEB_COMMANDS = new Set([
   "help", "model", "planner", "executor", "mode", "effort", "orchestrator", "orch", "review", "rounds", "steps", "notes", "style",
   "verbose", "status", "usage", "cost", "context", "compact", "btw", "clear", "new", "ws", "workspace", "resume", "ledger", "trace",
-  "permissions", "add-dir", "fallback", "skills",
+  "permissions", "add-dir", "fallback", "skills", "plugin", "rewind", "init", "export", "copy", "doctor", "hooks", "notify", "models",
+  "keys", "expand",
 ]);
+
+/** Ảnh dán/kéo vào ô chat được lưu ở đây (ngoài thư mục dự án). */
+const UPLOAD_DIR = join(CONFIG_DIR, "uploads");
+const IMG_EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
+const MAX_IMAGE = 10 * 1024 * 1024;
+/** Đường dẫn nằm trong thư mục ảnh tải lên (chặn đọc file tuỳ ý). */
+const inUploads = (p: string): boolean => {
+  try {
+    const real = realpathSync(p);
+    const base = realpathSync(UPLOAD_DIR);
+    return real.startsWith(base + "/") || real.startsWith(base + "\\");
+  } catch {
+    return false;
+  }
+};
 
 interface Client {
   ws: WsConn;
@@ -72,7 +89,7 @@ export async function startWeb(args: string[]): Promise<void> {
   if (!existsSync(join(uiDir, "index.html"))) throw new Error(`Chưa có giao diện web đã build (${uiDir}). Chạy: npm run build`);
 
   const token = randomBytes(24).toString("base64url");
-  const engine = new Engine();
+  const engine = new Commands();
   engine.agentInline = false;
   const wsArg = flag(args, "-w", "--workspace");
   if (wsArg) {
@@ -95,7 +112,8 @@ export async function startWeb(args: string[]): Promise<void> {
     for (const cl of clients) cl.ws.send(s);
   };
 
-  const messages = () => engine.history.map((m) => ({ role: m.role, content: m.content, model: m.model }));
+  const messages = () =>
+    engine.history.map((m) => ({ role: m.role, content: m.content, model: m.model, ...(m.images?.length ? { images: m.images } : {}) }));
   const state = () => ({
     version: VERSION,
     cwd: process.cwd(),
@@ -119,6 +137,8 @@ export async function startWeb(args: string[]): Promise<void> {
     effort: engine.cfg.effort ?? null,
     efforts: engine.cfg.efforts ?? {},
     style: engine.cfg.style,
+    notify: engine.cfg.notify,
+    notifyAfter: engine.cfg.notifyAfter,
     review: engine.cfg.review,
     chatReview: engine.cfg.chatReview,
     workspace: { name: engine.ws.name, dir: engine.ws.dir ?? null, notes: engine.ws.notes ?? null },
@@ -192,7 +212,8 @@ export async function startWeb(args: string[]): Promise<void> {
       .map((c) => `- \`${c.name}${c.args ? " " + c.args : ""}\` — ${c.desc}`)
       .join("\n") +
     "\n- `/tên-skill [yêu cầu]` — gọi skill\n- `!lệnh` — chạy lệnh shell, kết quả gửi kèm câu hỏi tiếp theo\n\n" +
-    "Các lệnh khác (plugin, rewind, init, export, doctor, …) dùng trong CLI `aic` (giai đoạn 2 sẽ có trên web).";
+    "Phím tắt: Enter gửi · Shift+Enter xuống dòng · Esc dừng · ↑↓ câu đã gửi · dán/kéo ảnh vào ô chat. " +
+    "`/update`, `/exit`, `/statusline` là lệnh của terminal (dùng CLI `aic`).";
 
   async function webCommand(line: string): Promise<string | undefined> {
     const [cmd = "", ...rest] = line.slice(1).split(/\s+/);
@@ -319,24 +340,9 @@ export async function startWeb(args: string[]): Promise<void> {
       case "ws":
       case "workspace":
       case "workspaces": {
-        const [sub = "", ...r] = arg.split(/\s+/).filter(Boolean);
-        if (!sub || sub === "list" || sub === "ls")
-          return Object.values(engine.wsFile.list)
-            .map((w) => `- ${w.name === engine.ws.name ? "**" + w.name + "**" : w.name} · ${w.dir ?? "(thư mục đang đứng)"}`)
-            .join("\n");
-        if (engine.running) return "Đang chạy một lượt.";
-        if (sub === "new" || sub === "create" || sub === "add") {
-          if (!r[0]) return "Dùng /ws new <tên> [thư mục]";
-          const name = slugWs(r[0]);
-          if (engine.wsFile.list[name]) return `Đã có workspace ${name}`;
-          const dir = r[1] ? resolvePath(r.slice(1).join(" ").replace(/^~(?=\/|$)/, homedir())) : process.cwd();
-          if (!dirOk(dir)) return `Không thấy thư mục ${dir}`;
-          engine.wsFile.list[name] = { name, dir, created: new Date().toISOString() };
-          engine.saveWs();
-          return clean(engine.useWorkspace(name));
-        }
-        const name = sub === "switch" || sub === "use" || sub === "cd" ? r[0] ?? "" : sub;
-        return clean(engine.useWorkspace(name));
+        const sub = arg.split(/\s+/)[0] ?? "";
+        if (engine.running && sub && !["list", "ls", "info", "show"].includes(sub)) return "Đang chạy một lượt.";
+        return clean(await engine.workspaceCommand(arg));
       }
       case "resume":
         return "Chọn phiên ở thanh bên trái (danh sách phiên của workspace).";
@@ -407,10 +413,74 @@ export async function startWeb(args: string[]): Promise<void> {
           engine.emit({ type: "skill", kind: it.kind === "skill" ? "skill" : "command", name: it.name, origin: it.origin });
           return turn(() => engine.runSkill(it, r.join(" ")), line);
         }
-        const all = engine.exts();
-        if (!all.length) return "Chưa có skill nào. Cài bằng CLI: `aic skills add owner/repo`";
-        return all.map((i) => `- \`/${i.name}\` · ${i.origin} · ${shortDesc(i.description, 90)}`).join("\n") + "\n\nCài/xoá skill: dùng CLI (`aic skills …`).";
+        return clean(await engine.skillsCommand(arg));
       }
+      case "plugin":
+      case "plugins":
+        return clean(await engine.pluginCommand(arg));
+      case "init":
+        return turn(() => engine.initProject(), line);
+      case "export":
+        if (!arg) return "Bấm **Tải về** trong menu ⋯ của phiên, hoặc gõ `/export <đường-dẫn.md>` để lưu file trên máy.";
+        return clean(engine.exportChat(arg));
+      case "copy":
+        return clean(engine.copyLast(arg));
+      case "doctor":
+        return "```\n" + clean(await engine.doctor()) + "\n```";
+      case "hooks": {
+        const hk = engine.cfg.hooks ?? {};
+        const rows = Object.entries(hk).flatMap(([ev, gs]) => (gs ?? []).flatMap((g) => g.hooks.map((h) => `- **${ev}** → \`${h.command}\``)));
+        return (
+          (rows.length ? rows.join("\n") : "Chưa có hook nào.") +
+          `\n\nSửa khoá \`hooks\` trong \`${join(CONFIG_DIR, "config.json")}\` (định dạng Claude Code). ` +
+          "UserPromptSubmit: exit 2 = chặn, stdout = ngữ cảnh thêm · Stop: sau mỗi lượt · SessionStart: khi mở phiên."
+        );
+      }
+      case "notify": {
+        const n = parseInt(arg, 10);
+        if (arg === "on" || arg === "off") engine.cfg.notify = arg === "on";
+        else if (n > 0) {
+          engine.cfg.notify = true;
+          engine.cfg.notifyAfter = n;
+        } else if (arg && arg !== "test") return "Dùng /notify on | off | <số giây>";
+        if (arg && arg !== "test") engine.saveCfg();
+        return `Thông báo khi xong: **${engine.cfg.notify ? `bật (lượt ≥ ${engine.cfg.notifyAfter} giây, khi tab không mở)` : "tắt"}**`;
+      }
+      case "models": {
+        const list = await (async () => {
+          if (engine.modelCache.length) return engine.modelCache;
+          try {
+            return await engine.registry.allModels();
+          } catch {
+            return [];
+          }
+        })();
+        const want = arg === "gemini" ? "agy" : arg;
+        return (
+          list
+            .filter((m) => !want || m.startsWith(want + ":"))
+            .map((m) => `- \`${m}\` · ${modelHint(m, m === engine.cfg.model)}`)
+            .join("\n") || "Chưa lấy được danh sách model."
+        );
+      }
+      case "keys":
+        return (
+          "**Phím tắt trên web**\n\n- Enter gửi · Shift+Enter xuống dòng\n- Esc dừng lượt đang chạy\n- ↑ / ↓ ở ô trống: câu đã gửi\n" +
+          "- `/` lệnh · `@` file · `!` lệnh shell\n- Dán (Ctrl/⌘+V) hoặc kéo ảnh vào ô chat\n- Hộp xin phép: phím 1–4, Esc = từ chối\n" +
+          "- Gửi khi đang chạy: tin được xếp hàng, tự gửi khi lượt xong"
+        );
+      case "rewind":
+      case "checkpoint":
+        return "Mở hộp **Quay lại** (nút ↺ trên tin của bạn, hoặc gõ /rewind).";
+      case "expand":
+      case "details":
+        return engine.lastRun ? "Mở **Chi tiết** dưới câu trả lời." : "Chưa có chi tiết của lượt nào.";
+      case "statusline":
+      case "update":
+      case "upgrade":
+      case "exit":
+      case "quit":
+        return `\`/${cmd}\` là lệnh của terminal. Dùng trong CLI \`aic\`.`;
       default: {
         const it = engine.exts().find((i) => i.name === cmd);
         if (it) {
@@ -418,7 +488,6 @@ export async function startWeb(args: string[]): Promise<void> {
           engine.emit({ type: "skill", kind: it.kind === "skill" ? "skill" : "command", name: it.name, origin: it.origin });
           return turn(() => engine.runSkill(it, arg), line);
         }
-        if (COMMANDS.some((c) => c.name === "/" + cmd)) return `Lệnh /${cmd} chưa có trên web (giai đoạn 2). Dùng trong CLI: \`aic\`.`;
         return `Không rõ lệnh /${cmd}. Gõ /help.`;
       }
     }
@@ -450,6 +519,8 @@ export async function startWeb(args: string[]): Promise<void> {
             return reply(await runShell(text.slice(1).trim()));
           }
           if (engine.running) return reply("Đang chạy một lượt. Chờ xong hoặc bấm Dừng.", false);
+          const imgs = Array.isArray(m.images) ? m.images.map(String).filter(inUploads) : [];
+          engine.nextImages = imgs;
           void engine.submit(text);
           return;
         }
@@ -494,6 +565,44 @@ export async function startWeb(args: string[]): Promise<void> {
           if (!s) return reply("Không thấy phiên.", false);
           if (wsOf(s) !== engine.ws.name && engine.wsFile.list[wsOf(s)]) engine.useWorkspace(wsOf(s), false);
           engine.loadSession(s);
+          pushState();
+          return;
+        }
+        case "upload": {
+          const ext = IMG_EXT[String(m.mime)];
+          if (!ext) return reply("Chỉ nhận ảnh PNG, JPEG, GIF, WebP.", false);
+          const buf = Buffer.from(String(m.data ?? ""), "base64");
+          if (!buf.length || buf.length > MAX_IMAGE) return reply("Ảnh trống hoặc lớn hơn 10 MB.", false);
+          const dir = join(UPLOAD_DIR, new Date().toISOString().slice(0, 7));
+          mkdirSync(dir, { recursive: true });
+          const file = join(dir, `${Date.now().toString(36)}-${randomBytes(4).toString("hex")}.${ext}`);
+          writeFileSync(file, buf);
+          send(cl, { type: "data", reqId: m.reqId, data: { path: file, size: buf.length } });
+          return;
+        }
+        case "rewind": {
+          if (engine.running) return reply("Đang chạy một lượt.", false);
+          const action = ["both", "conv", "code"].includes(m.action) ? m.action : "conv";
+          const r = engine.rewindTo(Number(m.i), action);
+          const rel = (f: string) => (f.startsWith(process.cwd() + "/") ? f.slice(process.cwd().length + 1) : f);
+          const lines = [
+            ...r.restored.map((f) => `- trả lại \`${rel(f)}\``),
+            ...r.removed.map((f) => `- xoá file agent tạo: \`${rel(f)}\``),
+            ...r.failed.map((f) => `- **không khôi phục được** \`${rel(f)}\``),
+            ...(r.skipped.length ? [`- file quá lớn, không có bản sao lưu: ${r.skipped.map(rel).join(", ")}`] : []),
+          ];
+          send(cl, {
+            type: "data",
+            reqId: m.reqId,
+            data: {
+              prompt: r.prompt ?? null,
+              text:
+                (r.prompt !== undefined ? `Đã quay về trước câu "${r.prompt.replace(/\s+/g, " ").slice(0, 60)}" (${engine.history.length} tin).` : "Đã khôi phục file.") +
+                (lines.length ? "\n\n" + lines.join("\n") : "") +
+                (action !== "conv" ? "\n\n_Thay đổi do lệnh shell (Bash) không được theo dõi._" : ""),
+            },
+          });
+          pushHistory();
           pushState();
           return;
         }
@@ -595,6 +704,93 @@ export async function startWeb(args: string[]): Promise<void> {
       return json(res, 200, list.map((m) => ({ id: m, hint: modelHint(m, false) })));
     }
     if (p === "/api/details") return json(res, 200, engine.lastRun ?? null);
+    if (p === "/api/rewind") return json(res, 200, engine.rewindPoints().reverse());
+    if (p === "/api/upload") {
+      const f = url.searchParams.get("p") ?? "";
+      if (!inUploads(f) || !existsSync(f)) {
+        res.writeHead(404, SEC);
+        return res.end();
+      }
+      const ext = extname(f).toLowerCase();
+      const type = ext === ".png" ? "image/png" : ext === ".gif" ? "image/gif" : ext === ".webp" ? "image/webp" : "image/jpeg";
+      res.writeHead(200, { ...SEC, "Content-Type": type, "Cache-Control": "private, max-age=86400" });
+      return res.end(readFileSync(f));
+    }
+    if (p === "/api/export") {
+      const md = [
+        `# Hội thoại aic · ${engine.ws.name} · ${new Date().toLocaleString("vi-VN")}`,
+        "",
+        ...engine.history.map((m) => `## ${m.role === "user" ? "❯ Bạn" : "● Trợ lý"}\n\n${m.content}\n`),
+      ].join("\n");
+      const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+      res.writeHead(200, {
+        ...SEC,
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Content-Disposition": `attachment; filename="aic-${engine.ws.name}-${stamp}.md"`,
+        "Cache-Control": "no-store",
+      });
+      return res.end(md);
+    }
+    if (p === "/api/extensions") {
+      const plugins = listPlugins(engine.cfg).map((x) => ({
+        key: x.key,
+        name: x.name,
+        description: x.description,
+        version: x.version ?? null,
+        from: x.from,
+        enabled: x.enabled,
+        skills: x.skills.map((i) => i.name),
+        commands: x.commands.map((i) => i.name),
+        unsupported: x.unsupported,
+      }));
+      const items = engine.exts().map((i) => ({ name: i.name, kind: i.kind, origin: i.origin, description: i.description, file: i.file }));
+      return json(res, 200, { plugins, marketplaces: knownMarketplaces(engine.cfg), items });
+    }
+    if (p === "/api/marketplace") {
+      const mk = knownMarketplaces(engine.cfg).find((m) => m.name === url.searchParams.get("name"));
+      if (!mk) return json(res, 404, { error: "Không có marketplace này" });
+      let f: ReturnType<typeof fetchSource> | undefined;
+      try {
+        f = fetchSource(mk.source);
+        const m = readMarketplace(f.dir);
+        const installed = new Set(listPlugins(engine.cfg).map((x) => x.name));
+        return json(res, 200, {
+          name: mk.name,
+          plugins: (m?.plugins ?? []).map((e) => ({ name: e.name, description: e.description ?? "", version: e.version ?? null, installed: installed.has(e.name) })),
+        });
+      } catch (e) {
+        return json(res, 500, { error: (e as Error).message });
+      } finally {
+        f?.cleanup();
+      }
+    }
+    if (p === "/api/settings") {
+      const cfg = engine.cfg;
+      return json(res, 200, {
+        style: cfg.style,
+        styles: ["ngan", "vua", "chi-tiet", ...customStyles().map((x) => x.name)],
+        review: cfg.chatReview,
+        orchReview: cfg.review,
+        reviewRounds: cfg.reviewRounds,
+        maxSteps: cfg.maxSteps,
+        plannerNotes: cfg.plannerNotes ?? "",
+        fallback: cfg.fallback,
+        verbose: cfg.verbose,
+        notify: cfg.notify,
+        notifyAfter: cfg.notifyAfter,
+        permissions: cfg.permissions ?? { allow: [], deny: [] },
+        hooks: Object.entries(cfg.hooks ?? {}).flatMap(([ev, gs]) => (gs ?? []).flatMap((g) => g.hooks.map((h) => ({ event: ev, command: h.command })))),
+        configFile: join(CONFIG_DIR, "config.json"),
+        addDirs: engine.addDirs,
+        workspace: { name: engine.ws.name, dir: engine.ws.dir ?? null, notes: engine.ws.notes ?? "" },
+        workspaces: Object.values(engine.wsFile.list).map((w) => ({
+          name: w.name,
+          dir: w.dir ?? null,
+          notes: w.notes ?? "",
+          sessions: listSessions(undefined, w.name).length,
+        })),
+      });
+    }
     // trang tĩnh
     const rel = p === "/" ? "index.html" : decodeURIComponent(p.slice(1));
     const file = normalize(join(uiDir, rel));

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { findCommand, subscriptionOnlyEnv, track } from "./providers/subprocess.js";
+import { findCommand, imageBlocks, subscriptionOnlyEnv, track } from "./providers/subprocess.js";
 import type { Usage } from "./providers/types.js";
 import { MarkdownStream } from "./markdown.js";
 import { Spinner } from "./spinner.js";
@@ -53,6 +53,8 @@ export interface AgentTurnOptions {
   pluginDirs?: string[];
   /** Thư mục thêm ngoài thư mục làm việc (--add-dir). */
   addDirs?: string[];
+  /** Ảnh đính kèm câu hỏi (đường dẫn tuyệt đối). */
+  images?: string[];
   /** Không vẽ gì ra terminal (giao diện web): chỉ phát sự kiện qua onEvent. */
   quiet?: boolean;
   /** Sự kiện của lượt agent (chữ, tool, danh sách việc) cho giao diện không phải terminal. */
@@ -477,7 +479,13 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
   o.signal?.addEventListener("abort", onAbort, { once: true });
 
   send({ type: "control_request", request_id: "init", request: { subtype: "initialize", hooks: null } });
-  send({ type: "user", message: { role: "user", content: o.prompt }, parent_tool_use_id: null, session_id: "" });
+  const blocks = o.images?.length ? imageBlocks(o.images) : [];
+  send({
+    type: "user",
+    message: { role: "user", content: blocks.length ? [...blocks, { type: "text", text: o.prompt }] : o.prompt },
+    parent_tool_use_id: null,
+    session_id: "",
+  });
 
   const code: number | null = await new Promise((resolve) => {
     child.on("close", (c) => resolve(c));
