@@ -539,17 +539,45 @@ export class Commands extends Engine {
     const ok = (b: boolean) => (b ? c.green("✓") : c.red("✗"));
     const ver = (cmd: string, args: string[]) => {
       try {
-        const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 15000 });
+        // Windows: .cmd (npm.cmd) phải chạy qua shell từ Node 20.12+.
+        const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 15000, shell: process.platform === "win32" && /\.cmd$/i.test(cmd) });
         return r.status === 0 ? (r.stdout || r.stderr).trim().split("\n")[0] : undefined;
       } catch {
         return undefined;
       }
     };
     const lines = [c.bold(`aic ${VERSION} · node ${process.version} · ${process.platform}`)];
+    // Cùng các mục trình cài (install.sh / install.ps1) kiểm tra, kèm lệnh cài khi thiếu.
+    const win = process.platform === "win32";
+    const mac = process.platform === "darwin";
+    const nodeMajor = parseInt(process.versions.node.split(".")[0] ?? "0", 10);
+    lines.push(
+      `${ok(nodeMajor >= 20)} Node.js ${process.version}` +
+        (nodeMajor >= 20 ? "" : c.yellow(` · cần >= 20: ${win ? "winget install OpenJS.NodeJS.LTS" : mac ? "brew install node" : "nvm install --lts"}`)),
+    );
+    const npmV = ver(win ? "npm.cmd" : "npm", ["-v"]);
+    lines.push(`${ok(!!npmV)} npm${npmV ? c.gray(" · " + npmV) : c.yellow(" · chưa có (đi kèm Node.js)")}`);
+    const gitV = ver("git", ["--version"]);
+    lines.push(
+      `${gitV ? c.green("✓") : c.gray("○")} git${gitV ? c.gray(" · " + gitV.replace(/^git version /, "")) : c.gray(` · không bắt buộc, cần cho aic update nhanh: ${win ? "winget install Git.Git" : mac ? "xcode-select --install" : "sudo apt-get install -y git"}`)}`,
+    );
     for (const p of this.registry.providers) {
       const found = p.isConfigured();
-      const v = found ? ver(findCommand(p.id === "claude" ? process.env.AIC_CLAUDE_BIN ?? "claude" : process.env.AIC_AGY_BIN ?? "agy") ?? p.id, ["--version"]) : undefined;
-      lines.push(`${ok(found)} ${p.displayName}${v ? c.gray(" · " + v) : ""}${found ? "" : c.yellow(" · " + p.authHint())}`);
+      const bin = findCommand(p.id === "claude" ? process.env.AIC_CLAUDE_BIN ?? "claude" : process.env.AIC_AGY_BIN ?? "agy") ?? p.id;
+      const v = found ? ver(bin, ["--version"]) : undefined;
+      let login = "";
+      if (found && p.id === "claude") {
+        // Chỉ hỏi trạng thái qua CLI (claude auth status), không đọc token.
+        try {
+          const r = spawnSync(bin, ["auth", "status"], { encoding: "utf8", timeout: 15000, shell: win && /\.cmd$/i.test(bin) });
+          if (/"loggedIn"\s*:\s*true/.test(r.stdout ?? "")) login = c.gray(" · đã đăng nhập");
+          else if (/"loggedIn"\s*:\s*false/.test(r.stdout ?? "")) login = c.yellow(" · chưa đăng nhập: chạy claude rồi /login");
+        } catch {
+          /* bản claude cũ không có auth status */
+        }
+      }
+      const install = p.id === "claude" ? (win ? "irm https://claude.ai/install.ps1 | iex" : "curl -fsSL https://claude.ai/install.sh | bash") : p.authHint();
+      lines.push(`${ok(found)} ${p.displayName}${v ? c.gray(" · " + v) : ""}${login}${found ? "" : c.yellow(" · " + install)}`);
     }
     await refreshAgy(true);
     lines.push(`${ok(true)} Hạn mức: ${quotaLine(["claude:x", "agy:gemini"])}`);

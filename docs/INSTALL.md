@@ -110,15 +110,38 @@ curl -fsSL https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/in
 irm https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/install.ps1 | iex
 ```
 
+Chỉ kiểm tra máy có đủ điều kiện, chưa cài gì:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/install.sh | bash -s -- --check
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/install.ps1))) -Check
+```
+
+Không có `curl` thì dùng `wget -qO- …/install.sh | bash`.
+
 Trình cài làm các bước sau:
-1. Kiểm tra Node 20 trở lên.
+1. Kiểm tra máy và in bảng ✓/○/✗:
+   - Node 20 trở lên và npm (bắt buộc);
+   - git (nên có; không có thì tải bản nén);
+   - kết nối tới GitHub, nhánh cần cài;
+   - Windows: phiên bản PowerShell, execution policy;
+   - `claude` đã cài và đã đăng nhập chưa (hỏi qua `claude auth status`, không đọc token), `agy` (tuỳ chọn).
+
+   Thiếu mục bắt buộc thì dừng và in lệnh cài cho đúng hệ điều hành (winget, brew, apt/dnf/pacman, nvm).
 2. Tải mã nguồn về `~/.ai-centralize/app` (Windows: `%LOCALAPPDATA%\ai-centralize\app`).
 3. Chạy `npm ci` và build.
 4. Tạo lệnh `aic`:
    - macOS / Linux: `~/.local/bin/aic`
    - Windows: `%LOCALAPPDATA%\ai-centralize\bin\aic.cmd`
-5. Thêm thư mục chứa `aic` vào PATH.
-6. Báo nếu thiếu `claude` hoặc `agy`.
+5. Thêm thư mục chứa `aic` vào PATH:
+   - zsh: `~/.zshrc`;
+   - bash: `~/.bash_profile` và `~/.bashrc` (macOS), `~/.bashrc` và `~/.profile` (Linux);
+   - fish: `~/.config/fish/conf.d/ai-centralize.fish`;
+   - Windows: PATH của người dùng.
+6. Bước nào lỗi thì báo tên bước, lý do, cách sửa và 25 dòng cuối của log (log đầy đủ ở thư mục tạm). Không in stack trace. Khi chạy bằng `irm | iex`, trình cài không đóng cửa sổ PowerShell của bạn.
 
 **Mở terminal mới** rồi gõ `aic`.
 
@@ -196,13 +219,13 @@ Chạy một lần không vào giao diện: `aic -p "câu hỏi"`, `aic --orch "
 ## 8. Kiểm tra cài đặt
 
 ```bash
-aic --version        # ai-centralize 0.13.0
+aic --version        # ai-centralize 0.15.1
 aic                  # rồi gõ /doctor
 ```
 
-`/doctor` hiện các dòng ✓/✗ cho:
-- Node;
-- `claude` (phiên bản, gói);
+`/doctor` kiểm tra cùng các mục như trình cài, hiện ✓/✗ kèm lệnh sửa:
+- Node 20 trở lên, npm, git;
+- `claude` (phiên bản, gói, đã đăng nhập chưa);
 - `agy`;
 - hạn mức;
 - thư mục dữ liệu;
@@ -218,6 +241,7 @@ Dòng ✗ kèm gợi ý sửa.
 | Gỡ, giữ cấu hình và lịch sử | `aic uninstall` |
 | Gỡ sạch | `aic uninstall --purge` |
 | Gỡ khi lệnh aic đã hỏng | `curl -fsSL https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/install.sh \| bash -s -- --uninstall` |
+| Gỡ khi lệnh aic đã hỏng (Windows) | `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/neihc1405/ai-ide-centralize/main/install.ps1))) -Uninstall` (hoặc `$env:AIC_UNINSTALL='1'; irm …/install.ps1 \| iex`) |
 
 ## 10. Dữ liệu lưu ở đâu
 
@@ -247,6 +271,13 @@ aic không lưu mật khẩu, token hay API key. Việc đăng nhập do `claude
 | `Đã chạm hạn mức của gói` | Xem `/usage`. Bật `/fallback auto` để tự chuyển sang nền tảng còn hạn mức |
 | `EACCES: permission denied` khi `npm link` / `npm install -g` | Đừng dùng `sudo`. Hãy dùng trình cài (đặt aic trong `~/.local/bin`), hoặc đặt `npm config set prefix ~/.npm-global` rồi thêm `~/.npm-global/bin` vào PATH |
 | Windows: `… cannot be loaded because running scripts is disabled` | Chạy `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, chọn Y, rồi chạy lại lệnh cài. Hoặc chạy một lần: `powershell -ExecutionPolicy Bypass -File install.ps1` |
+| Windows, chạy `irm … \| iex` báo `param : The term 'param' is not recognized` | Lỗi của trình cài bản 0.15.0 trở về trước (khối `param` không chạy được qua `iex`). Đã sửa ở 0.15.1: chạy lại đúng lệnh cài |
+| Windows: `process.versions.node.split(.)[0]` … `SyntaxError: Unexpected token '.'`, sau đó `You cannot call a method on a null-valued expression` | Cũng là lỗi trình cài cũ: PowerShell 5.1 bỏ dấu `"` khi truyền tham số cho `node`. Bản 0.15.1 lấy phiên bản bằng `node -v`. Chạy lại lệnh cài. Node của bạn không có vấn đề gì |
+| `✗ Lỗi ở bước: Kiểm tra máy` | Làm theo từng dòng `•` bên dưới (cài Node/git/…), **mở terminal mới**, rồi chạy lại lệnh cài. Xem trước bằng `--check` / `-Check` |
+| `✗ Lỗi ở bước: Cài phụ thuộc (npm ci)` | Xem 25 dòng log in kèm. `ECONNREFUSED`/`ETIMEDOUT`: mạng hoặc proxy npm (`npm config get registry`, `npm config set proxy …`). `EACCES`/`EPERM`: đừng dùng sudo; Windows thì đóng các cửa sổ aic đang chạy, tạm tắt quét virus thư mục cài. `ENOSPC`: ổ đĩa đầy |
+| `✗ Lỗi ở bước: Build` | Gửi log in kèm khi báo lỗi. Thường do Node quá cũ (`node -v` phải ≥ 20) |
+| `Nhánh '…' không có` | Bỏ `AIC_BRANCH` / `--branch` để dùng `main`. Repo riêng tư thì đăng nhập git trước (`gh auth login`) |
+| Windows: cài xong gõ `aic` báo không nhận lệnh | Mở cửa sổ PowerShell/Terminal **mới** (PATH chỉ cập nhật cho cửa sổ mới) |
 | Chữ/khung hiển thị lệch | Dùng terminal hỗ trợ UTF-8 và màu (iTerm2, Windows Terminal), font có ký tự khung (▰ ╭ ⎿). Terminal hẹp dưới 60 cột thì aic tự rút gọn giao diện |
 | Chạy trong pipe hoặc CI | Không có TTY thì aic đọc từng dòng từ stdin (`printf 'câu hỏi\nexit\n' \| aic`). Chế độ agent sẽ từ chối mọi thao tác sửa file |
 

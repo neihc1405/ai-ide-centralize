@@ -1,6 +1,6 @@
 {
   "name": "ai-centralize",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "description": "CLI chat đa model (Claude + Gemini) có chế độ orchestrator",
   "type": "module",
   "bin": {
@@ -12,7 +12,8 @@
     "dev": "tsx src/cli.ts",
     "build:web": "vite build --config web/vite.config.ts",
     "dev:web": "vite --config web/vite.config.ts",
-    "typecheck:web": "tsc -p web/tsconfig.json"
+    "typecheck:web": "tsc -p web/tsconfig.json",
+    "check:install": "node scripts/check-installers.mjs"
   },
   "engines": {
     "node": ">=20"
