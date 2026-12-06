@@ -1,4 +1,4 @@
-# ai-centralize (v0.13.1)
+# ai-centralize (v0.13.2)
 
 CLI chat trong terminal kiểu Claude Code, chọn được model của **Claude** và **Gemini** (dùng hạn mức gói Pro, không API key):
 
@@ -153,7 +153,8 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 
 - `Esc` hoặc `Ctrl+C` khi đang trả lời: dừng. `Ctrl+C` khi đang gõ: xoá dòng; ở dòng trống bấm 2 lần để thoát.
 - `Shift+Tab`: đổi chế độ. `Ctrl+O`: mở chi tiết các bước orchestrator vừa chạy. `exit`, `quit`, `:q`, `Ctrl+D`: thoát.
-- `\` cuối dòng rồi Enter: viết tiếp dòng sau. `↑/↓`: lịch sử (lưu giữa các lần mở). `Ctrl+R`: tìm trong lịch sử (gõ để lọc, Tab chọn, Esc thôi).
+- Gợi ý (`/` lệnh, tham số, `@file`): `↑/↓` chọn ngay, không cần Tab trước. `Enter` lấy gợi ý đang tô: lệnh không cần tham số thì chạy luôn; lệnh có tham số hoặc thư mục thì điền vào để gõ tiếp. `Tab` cũng điền. `Esc` đóng danh sách.
+- `\` cuối dòng rồi Enter: viết tiếp dòng sau. `↑/↓` khi không có danh sách gợi ý: lịch sử (lưu giữa các lần mở). `Ctrl+R`: tìm trong lịch sử (gõ để lọc, Tab chọn, Esc thôi).
 - Gõ trong lúc model đang trả lời: chữ được giữ lại; Enter thì câu đó **xếp hàng** và tự gửi ngay sau lượt hiện tại.
 - `Ctrl+O` ở chế độ agent: xem kết quả đầy đủ của từng tool (Read, Bash…) của lượt vừa rồi.
 - `@đường/dẫn`: đính kèm file hoặc thư mục (gợi ý tên file khi gõ).
@@ -162,14 +163,22 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 - Lượt chạy ≥ 30 giây: chuông terminal + thông báo hệ thống khi xong (`/notify on|off|<giây>`).
 - Mỗi phiên tự lưu vào `~/.ai-centralize/sessions/` (theo workspace). `/resume` hoặc `aic -r` để mở lại, `aic -c` để tiếp tục phiên gần nhất.
 
+### Chọn model và effort (0.13.2)
+
+- `/planner`, `/executor`, `/model` mở bộ chọn (↑/↓, gõ để lọc). Mỗi model có ghi chú: Opus mạnh nhất, Sonnet cân bằng, Haiku nhanh và rẻ; model agy ghi mức (low/medium/high…) nằm ngay trong tên.
+- Chọn model **Claude** xong, aic hỏi tiếp **effort** cho vai đó: auto · low · medium · high · xhigh · max. Effort lưu trong config theo từng vai (chat, planner/lead, executor, review) và được gửi bằng `--effort` khi gọi `claude -p`.
+- `/orchestrator` (không tham số) có thêm các mục ◆ ở đầu menu: Planner/lead, Executor/helper, Model dẫn dắt, Effort người duyệt, Mức dùng Claude. Gõ thẳng cũng được: `/orchestrator planner`, `/orchestrator executor claude:haiku low`, `/orchestrator effort review medium`.
+- Dòng trạng thái ghi effort cạnh model Claude, ví dụ `⏵ chat · claude:sonnet · effort medium`.
+- Thứ tự ưu tiên: effort riêng của vai → effort chung (`/effort <mức>`) → mặc định (lead tiết kiệm: low; người duyệt: low; còn lại theo Claude Code).
+
 ## Lệnh trong REPL
 
 | Lệnh | Tác dụng |
 |---|---|
 | `/model` | Mở bộ chọn model chat (↑/↓, gõ để lọc, Enter) |
-| `/planner` | Mở bộ chọn model lập kế hoạch |
-| `/executor` | Mở bộ chọn model thực thi |
-| `/model <provider:model>` | Chọn thẳng bằng tên, ví dụ `/executor agy:gemini-4-neon-high` |
+| `/planner` | Mở bộ chọn model lập kế hoạch/dẫn dắt (lead). Chọn model Claude xong thì chọn tiếp effort |
+| `/executor` | Mở bộ chọn model thực thi (helper). Chọn model Claude xong thì chọn tiếp effort |
+| `/model <provider:model> [effort]` | Chọn thẳng bằng tên, ví dụ `/executor agy:gemini-4-neon-high`, `/planner claude:opus high` |
 | `/models [claude\|agy]` | Liệt kê model |
 | `/mode chat\|orch\|agent` | Chuyển chat / orchestrator / agent |
 | `/permissions` | Quyền agent: hỏi trước khi sửa, hay tự sửa file |
@@ -193,7 +202,7 @@ Agent chạy bằng `claude -p` (gói Claude Pro) với tool Read, Grep, Glob, E
 | `/ws`, `/workspace` | Workspace: tạo, đổi, đổi tên, xoá, thư mục, ghi chú, model riêng |
 | `/expand` (hoặc Ctrl+O) | Mở/thu gọn chi tiết từng bước của lượt orchestrator vừa rồi |
 | `/usage` | % hạn mức gói còn lại (5 giờ, tuần) + giờ hồi + token đã dùng |
-| `/effort low\|medium\|high\|xhigh\|max\|auto` | Mức suy nghĩ, gửi `--effort` cho claude và agy |
+| `/effort [chat\|planner\|executor\|review] low\|medium\|high\|xhigh\|max\|auto` | Mức suy nghĩ (`--effort` của `claude -p`): chung, hoặc riêng từng vai. `/effort` không tham số: xem mức của từng vai |
 | `/init` | Claude đọc dự án (chỉ đọc) và viết `AIC.md`: ghi nhớ dự án luôn gửi kèm cho mọi model |
 | `/export [file.md]` | Xuất hội thoại ra markdown |
 | `/copy` | Chép câu trả lời gần nhất vào clipboard |

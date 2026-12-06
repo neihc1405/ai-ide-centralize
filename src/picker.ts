@@ -1,5 +1,5 @@
 import { emitKeypressEvents } from "node:readline";
-import { c } from "./ui.js";
+import { c, fit } from "./ui.js";
 
 /**
  * Bộ chọn trong terminal: ↑/↓ để di chuyển, gõ chữ để lọc, Enter để chọn, Esc để huỷ.
@@ -51,7 +51,9 @@ export async function pick(
     if (list.length > PAGE) lines.push(c.dim(`  … ${list.length} mục`));
     // xoá khung cũ rồi vẽ lại
     if (drawn > 0) stdout.write(`\x1b[${drawn}A`);
-    stdout.write("\x1b[0J" + lines.join("\n") + "\n");
+    const w = Math.max(20, (stdout.columns || 80) - 1);
+    // cắt vừa bề ngang: dòng tự xuống hàng làm đếm sai số dòng khi vẽ lại
+    stdout.write("\x1b[0J" + lines.map((l) => fit(l, w)).join("\n") + "\n");
     drawn = lines.length;
   };
 

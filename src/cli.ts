@@ -31,8 +31,8 @@ const SHORTCUTS = [
   "@file      đính kèm file/thư mục",
   "!lệnh      chạy shell, kết quả vào ngữ cảnh",
   "\\ + Enter  xuống dòng",
-  "Tab        điền gợi ý",
-  "↑ ↓        lịch sử câu đã gõ",
+  "↑ ↓        chọn gợi ý (khi có) / lịch sử",
+  "Enter Tab  lấy gợi ý đang chọn · Esc đóng",
   "Ctrl+R     tìm trong lịch sử",
   "Shift+Tab  đổi chế độ chat/orch/agent",
   "Esc        dừng model đang trả lời",
@@ -70,7 +70,7 @@ import {
   addArtifact, addAssumptions, constraintList, dropEntry, emptyLedger, isEmptyLedger, latestCode, ledgerMarkdown,
   pinConstraint, renderPacket, scanConstraints, splitNotes, updateLedger, type Ledger,
 } from "./ledger.js";
-import { CONFIG_DIR, EFFORTS, type Effort } from "./config.js";
+import { CONFIG_DIR, EFFORT_ROLES, EFFORTS, type Effort, type EffortRole } from "./config.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { UsageTracker } from "./usage.js";
@@ -91,8 +91,8 @@ const COMMANDS: { name: string; args?: string; desc: string }[] = [
   { name: "/model", args: "[provider:model] [effort]", desc: "Chọn model chat (kèm mức effort tuỳ chọn)" },
   { name: "/orchestrator", desc: "Chọn hoặc tạo cấu hình orchestrator (preset)" },
   { name: "/orch", args: "<nhiệm vụ>", desc: "Chạy 1 nhiệm vụ bằng orchestrator" },
-  { name: "/planner", args: "[provider:model]", desc: "Chọn model lập kế hoạch (mạnh)" },
-  { name: "/executor", args: "[provider:model]", desc: "Chọn model thực thi (rẻ hơn)" },
+  { name: "/planner", args: "[provider:model] [effort]", desc: "Chọn model lập kế hoạch/dẫn dắt (menu + effort)" },
+  { name: "/executor", args: "[provider:model] [effort]", desc: "Chọn model thực thi (menu + effort)" },
   { name: "/mode", args: "[chat|orch|agent]", desc: "Chat thường, orchestrator hay agent" },
   { name: "/permissions", args: "[ask|edit|plan|allow|deny|remove] …", desc: "Quyền agent (hỏi/tự sửa/lập kế hoạch) và luật allow/deny kiểu Claude Code" },
   { name: "/review", args: "on|off|auto", desc: "Duyệt kết quả: orchestrator duyệt + sửa vòng lặp; chat tự soát (auto: khi có code/dài)" },
@@ -103,7 +103,7 @@ const COMMANDS: { name: string; args?: string; desc: string }[] = [
   { name: "/status", desc: "Xem cấu hình hiện tại" },
   { name: "/usage", desc: "% hạn mức gói còn lại (5 giờ, tuần) + token đã dùng · /usage live tự cập nhật" },
   { name: "/keys", desc: "Bảng phím tắt (hoặc gõ ? ở ô trống)" },
-  { name: "/effort", args: "[low|medium|high|xhigh|max|auto]", desc: "Mức suy nghĩ của model (--effort)" },
+  { name: "/effort", args: "[chat|planner|executor|review] [low|medium|high|xhigh|max|auto]", desc: "Mức suy nghĩ (--effort) chung hoặc theo vai" },
   { name: "/rewind", desc: "Quay lại trước một câu hỏi: cắt hội thoại và/hoặc trả file agent đã sửa (Esc Esc)" },
   { name: "/btw", args: "<câu hỏi>", desc: "Hỏi nhanh bên lề: dùng ngữ cảnh hiện tại nhưng không lưu vào hội thoại" },
   { name: "/add-dir", args: "<thư mục>", desc: "Cho agent đọc/sửa thêm thư mục ngoài thư mục làm việc" },
@@ -386,25 +386,24 @@ class App {
   statusLine(): string {
     const mode =
       this.cfg.mode === "chat"
-        ? c.orange(`⏵ chat · ${this.cfg.model}`)
+        ? c.orange(`⏵ chat · ${this.cfg.model}${this.effortTag("model", this.cfg.model)}`)
         : this.cfg.mode === "orchestrator"
           ? c.yellow(
               this.leadActive()
-                ? `⏵⏵ orchestrator${this.cfg.preset ? " " + this.cfg.preset : ""} · lead ${this.leadLabel()} · helper ${this.cfg.executor} · ${this.cfg.orchBudget ?? "claude"}`
-                : `⏵⏵ orchestrator${this.cfg.preset ? " " + this.cfg.preset : ""} · ${this.cfg.planner} → ${this.cfg.executor}`,
+                ? `⏵⏵ orchestrator${this.cfg.preset ? " " + this.cfg.preset : ""} · lead ${this.leadLabel()}${this.effortTag("planner", formatRef(this.leadRef()))} · helper ${this.cfg.executor}${this.effortTag("executor", this.cfg.executor)} · ${this.cfg.orchBudget ?? "claude"}`
+                : `⏵⏵ orchestrator${this.cfg.preset ? " " + this.cfg.preset : ""} · ${this.cfg.planner}${this.effortTag("planner", this.cfg.planner)} → ${this.cfg.executor}${this.effortTag("executor", this.cfg.executor)}`,
             )
           : this.cfg.agentPerm === "edit"
-            ? c.magenta(`⏵⏵⏵ agent · tự sửa file · ${this.agentModel()}`)
+            ? c.magenta(`⏵⏵⏵ agent · tự sửa file · ${this.agentModel()}${this.effortTag("model", this.agentModel())}`)
             : this.cfg.agentPerm === "plan"
-              ? c.blue(`⏸ agent · lập kế hoạch (chỉ đọc) · ${this.agentModel()}`)
-              : c.cyan(`⏵⏵⏵ agent · hỏi trước khi sửa · ${this.agentModel()}`);
-    const effort = this.cfg.effort ? c.gray(` · effort ${this.cfg.effort}`) : "";
+              ? c.blue(`⏸ agent · lập kế hoạch (chỉ đọc) · ${this.agentModel()}${this.effortTag("model", this.agentModel())}`)
+              : c.cyan(`⏵⏵⏵ agent · hỏi trước khi sửa · ${this.agentModel()}${this.effortTag("model", this.agentModel())}`);
     const ctx = this.history.length ? ` · ~${fmtNum(this.contextTokens())} token ngữ cảnh` : "";
     this.refreshStatusLine();
     void refreshAgy(); // tối đa mỗi 60 giây, chạy nền; xong thì ô nhập tự vẽ lại
     const w = cols() - 3;
     const tk = this.turnTokens();
-    return `  ${mode}${effort} ${c.gray("(shift+tab đổi)")}\n` +
+    return `  ${mode} ${c.gray("(shift+tab đổi)")}\n` +
       `  ${c.gray("▣ " + this.ws.name + ctx)}${tk ? c.gray(" · lượt trước: ") + tk : ""}\n` +
       `  ${quotaLine(this.modelsInUse(), w)}` +
       (this.customStatus ? `\n  ${this.customStatus}` : "");
@@ -476,6 +475,29 @@ class App {
   /** Model cho agent: model chat nếu là Claude, không thì claude:sonnet (agy chưa hỗ trợ xin phép từng thao tác). */
   agentModel(): string {
     return this.cfg.model.startsWith("claude:") ? this.cfg.model : "claude:sonnet";
+  }
+
+  /** Effort của một vai: riêng vai đó → effort chung (/effort) → undefined (mặc định của CLI). */
+  effortOf(role: EffortRole): Effort | undefined {
+    return this.cfg.efforts?.[role] ?? this.cfg.effort;
+  }
+
+  /** Effort cho một lần gọi model: đoán vai theo model đang gọi (executor/planner/chat). */
+  effortForRef(ref: ModelRef): Effort | undefined {
+    const s = formatRef(ref);
+    if (this.cfg.mode === "orchestrator") {
+      if (s === this.cfg.executor) return this.effortOf("executor");
+      if (s === this.cfg.planner || s === formatRef(this.leadRef())) return this.effortOf("planner");
+    }
+    if (s === this.cfg.model) return this.effortOf("model");
+    return this.cfg.effort;
+  }
+
+  /** " · effort X" cạnh tên model Claude trên dòng trạng thái (agy: mức nằm trong tên model). */
+  effortTag(role: EffortRole, model: string): string {
+    if (!model.startsWith("claude:")) return "";
+    const e = this.effortOf(role);
+    return e ? ` · effort ${e}` : "";
   }
 
   agentAllow = new Set<string>();
@@ -580,7 +602,7 @@ class App {
       ask: (t, i) => this.askPermission(t, i),
       system: [stylePrompt(this.cfg.style), this.wsNotes(), skillIndex(this.exts()), agentPacket].filter(Boolean).join("\n\n"),
       stats: this.cfg.verbose,
-      effort: this.cfg.effort,
+      effort: this.effortOf("model"),
       rules: this.cfg.permissions,
       onBeforeEdit: (p) => this.cps().backup(p),
       approvePlan: (p) => this.approvePlan(p),
@@ -763,7 +785,7 @@ class App {
         req = { ...req, model: fb.model };
       }
       try {
-        res = await ref.provider.chat({ ...req, effort: req.effort ?? this.cfg.effort, onText, onStatus });
+        res = await ref.provider.chat({ ...req, effort: req.effort ?? this.effortForRef(ref), onText, onStatus });
       } catch (e) {
         const fb2 = this.fallbackFor(formatRef(ref));
         if (!fb2 || this.abort?.signal.aborted || chars > 0 || !LIMIT_RE.test((e as Error).message)) throw e;
@@ -915,7 +937,19 @@ class App {
 
   /** Tải sẵn danh sách model để gợi ý khi gõ. */
   warmModels(): void {
-    this.registry.allModels().then((m) => (this.modelCache = m)).catch(() => {});
+    this.modelsP = this.registry.allModels().then((m) => (this.modelCache = m)).catch(() => this.modelCache);
+  }
+  modelsP?: Promise<string[]>;
+
+  /** Danh sách model cho bộ chọn: dùng bản đã lấy lúc khởi động (agy liệt kê model khá chậm), chưa có thì lấy ngay. */
+  async models(): Promise<string[]> {
+    if (this.modelCache.length) return this.modelCache.slice();
+    out(c.dim("Đang lấy danh sách model…\n"));
+    // chờ lượt tải sẵn đang chạy (không gọi agy song song); quá 10 giây thì dùng danh sách gợi ý có sẵn
+    this.modelsP ??= this.registry.allModels().then((m) => (this.modelCache = m));
+    const fallback = this.registry.providers.filter((p) => p.isConfigured()).flatMap((p) => p.suggestedModels.map((m) => `${p.id}:${m}`));
+    const got = await Promise.race([this.modelsP.catch(() => [] as string[]), new Promise<string[]>((r) => setTimeout(() => r([]), 10_000).unref())]);
+    return got.length ? got.slice() : fallback;
   }
 
   /** Gợi ý cho dòng đang gõ. */
@@ -961,7 +995,23 @@ class App {
       case "/planner":
       case "/executor": {
         const cur = this.cfg[cmd.slice(1) as "model" | "planner" | "executor"];
-        return opts(this.modelCache.map((m) => [m, m === cur ? "đang dùng" : undefined]));
+        const m = arg.match(/^(\S+)\s+(\S*)$/);
+        if (m) {
+          // đã gõ model + dấu cách: gợi ý mức effort (Claude)
+          if (!m[1]!.startsWith("claude:")) return [];
+          return ["auto", ...EFFORTS]
+            .filter((e) => e.startsWith(m[2]!))
+            .map((e) => ({ value: `${cmd} ${m[1]} ${e}`, label: e, desc: e === "auto" ? "mặc định" : EFFORT_HINT[e as Effort] }));
+        }
+        return opts(this.modelCache.map((x) => [x, (x === cur ? "đang dùng · " : "") + modelHint(x, false)]));
+      }
+      case "/effort": {
+        const roles: [string, string][] = [["chat ", "model chat/agent"], ["planner ", "planner + lead"], ["executor ", "executor/helper"], ["review ", "người duyệt"]];
+        const m = arg.match(/^(chat|planner|executor|review)\s+(\S*)$/);
+        const lv = (pre: string, q: string) =>
+          ["auto", ...EFFORTS].filter((e) => e.startsWith(q)).map((e) => ({ value: `${cmd} ${pre}${e}`, label: e, desc: e === "auto" ? "mặc định" : EFFORT_HINT[e as Effort] }));
+        if (m) return lv(m[1] + " ", m[2]!);
+        return [...opts(roles), ...lv("", arg)];
       }
       case "/mode":
         return opts([["chat", "chat thường"], ["orch", "orchestrator"], ["agent", "đọc/sửa file, chạy lệnh"]]);
@@ -988,7 +1038,15 @@ class App {
       case "/models":
         return opts([["claude", "Claude Code"], ["agy", "Antigravity"]]);
       case "/orchestrator":
-        return opts(Object.entries(allPresets(this.cfg)).map(([n, p]) => [n, `${p.planner} → ${p.executor}`]));
+        return opts([
+          ["planner", `chọn model planner/lead (${this.cfg.planner})`],
+          ["executor", `chọn model executor/helper (${this.cfg.executor})`],
+          ["lead ", `model dẫn dắt (${this.cfg.leadModel ?? "auto"})`],
+          ["effort", "effort từng vai"],
+          ["budget ", `mức dùng Claude (${this.cfg.orchBudget ?? "claude"})`],
+          ["style ", `lead | pipeline (${this.cfg.orchStyle})`],
+          ...Object.entries(allPresets(this.cfg)).map(([n, p]): [string, string] => [n, `preset · ${p.planner} → ${p.executor}`]),
+        ]);
       case "/ws":
       case "/workspace":
         return opts([
@@ -1063,23 +1121,27 @@ class App {
 
   async chooseModel(key: "model" | "planner" | "executor", spec: string): Promise<string> {
     const [m0, eff] = spec.split(/\s+/);
-    if (eff && (EFFORTS as string[]).includes(eff.toLowerCase())) {
+    if (eff) {
+      const e = eff.toLowerCase();
+      if (e !== "auto" && !(EFFORTS as string[]).includes(e)) return c.yellow(`Effort không hợp lệ: ${eff} (${EFFORTS.join("|")}|auto)`);
       const r = this.setModel(key, m0!);
-      this.cfg.effort = eff.toLowerCase() as Effort;
+      this.setEffort(key, e === "auto" ? undefined : (e as Effort));
       this.saveCfg();
-      return `${r} · effort ${this.cfg.effort}`;
+      return `${r} · effort ${e}`;
     }
     if (!spec) {
-      const labels = { model: "Model chat", planner: "Planner (lập kế hoạch)", executor: "Executor (thực thi)" };
-      out(c.dim("Đang lấy danh sách model…\n"));
-      const items = await this.registry.allModels();
+      const labels = { model: "Model chat", planner: "Planner / lead (lập kế hoạch, dẫn dắt)", executor: "Executor / helper (thực thi)" };
+      const items = await this.models();
       if (!stdin.isTTY) {
-        return items.map((m) => `  ${m}`).join("\n") + c.yellow(`\nGõ /${key} <provider:model> để chọn.`);
+        return items.map((m) => `  ${m}`).join("\n") + c.yellow(`\nGõ /${key} <provider:model> [effort] để chọn.`);
       }
       if (!items.includes(this.cfg[key])) items.unshift(this.cfg[key]);
-      const chosen = await pick(labels[key], items, this.cfg[key]);
+      const chosen = await pick(labels[key], items.map((m) => ({ label: m, value: m, hint: modelHint(m, m === this.cfg[key]) })), this.cfg[key]);
       if (!chosen) return "Giữ nguyên " + this.cfg[key];
-      spec = chosen;
+      const r = this.setModel(key, chosen);
+      // Claude: chọn tiếp mức effort cho vai này
+      if (this.cfg[key].startsWith("claude:")) return r + "\n" + (await this.pickEffort(key, this.cfg[key]));
+      return r + c.gray(" · agy: mức suy nghĩ nằm trong tên model");
     }
     return this.setModel(key, spec);
   }
@@ -1157,7 +1219,7 @@ class App {
         },
       ],
       maxTokens: 1024,
-      effort: "low", // chỉ chấm điểm: không cần suy nghĩ dài
+      effort: this.cfg.efforts?.review ?? "low", // chỉ chấm điểm: không cần suy nghĩ dài
       signal: this.abort?.signal,
     });
     const r = parseReview(rev.text);
@@ -1399,7 +1461,7 @@ class App {
             system: REVIEW_SHORT,
             messages: [{ role: "user", content: (constraints ? `RÀNG BUỘC:\n${constraints}\n\n` : "") + `Yêu cầu:\n${task}\n\nCâu trả lời:\n${answer.slice(0, 24000)}` }],
             maxTokens: 400,
-            effort: "low",
+            effort: this.cfg.efforts?.review ?? "low",
             signal: this.abort?.signal,
           });
           const r = parseReview(rv.text);
@@ -1526,7 +1588,7 @@ class App {
         resume: res?.id,
         cwd: res?.cwd ?? leadCwd(false),
         // lead suy nghĩ nhiều lượt trong một phiên: mặc định medium (tiết kiệm: low) cho đỡ token (đặt /effort để đổi)
-        effort: this.cfg.effort ?? (saving ? "low" : "medium"),
+        effort: this.cfg.efforts?.planner ?? this.cfg.effort ?? (saving ? "low" : "medium"),
         maxOutput: saving ? 4000 : undefined,
         signal: this.abort?.signal,
         onText: (d) => {
@@ -1676,7 +1738,7 @@ class App {
               },
             ],
             maxTokens: 1024,
-            effort: "low",
+            effort: this.cfg.efforts?.review ?? "low",
             signal: this.abort?.signal,
           });
           const r = parseReview(rv.text);
@@ -1749,7 +1811,7 @@ class App {
   /** Trình tạo/sửa preset: chọn planner, executor, review, số bước, chỉ dẫn, tên. */
   async presetWizard(base?: { name: string; p: OrchPreset }): Promise<string> {
     out(c.bold(base ? `Sửa preset ${base.name}\n` : "Tạo preset orchestrator mới\n"));
-    const models = await this.registry.allModels();
+    const models = await this.models();
     const planner = await pick("1/5 Planner (model mạnh, lập kế hoạch)", models, base?.p.planner ?? this.cfg.planner);
     if (!planner) return "Đã huỷ.";
     const executor = await pick("2/5 Executor (model rẻ, làm từng bước)", models, base?.p.executor ?? this.cfg.executor);
@@ -1814,6 +1876,12 @@ class App {
       }[b];
       return `Mức dùng Claude: ${c.bold(b)} ${c.gray("· " + desc)}`;
     }
+    if (arg === "planner" || arg === "executor") return this.chooseModel(arg, "");
+    if (arg.startsWith("planner ") || arg.startsWith("executor ")) {
+      const [k, ...rest] = arg.split(/\s+/);
+      return this.chooseModel(k as "planner" | "executor", rest.join(" "));
+    }
+    if (arg.startsWith("effort")) return this.effortCommand(arg.slice(6).trim());
     if (arg.startsWith("lead")) {
       const v = arg.slice(4).trim();
       if (v) {
@@ -1828,7 +1896,13 @@ class App {
         .map(([n, p]) => `  ${n.padEnd(14)} ${p.planner} → ${p.executor}${p.review ? " (duyệt lại)" : ""}`)
         .join("\n") + c.yellow("\nGõ /orchestrator <tên> để dùng.");
     }
+    const tag = (r: EffortRole, m: string) => (m.startsWith("claude:") ? ` · effort ${this.effortOf(r) ?? "auto"}` : "");
     const items = [
+      { label: "◆ Planner / lead", value: "set:planner", hint: `${this.cfg.planner}${tag("planner", this.cfg.planner)} · lead ${this.cfg.leadModel ?? "auto"}` },
+      { label: "◆ Executor / helper", value: "set:executor", hint: `${this.cfg.executor}${tag("executor", this.cfg.executor)}` },
+      { label: "◆ Model dẫn dắt (lead)", value: "set:lead", hint: `${this.cfg.leadModel ?? "auto"} → ${formatRef(this.leadRef())}` },
+      { label: "◆ Effort người duyệt", value: "set:review", hint: this.cfg.efforts?.review ?? "low" },
+      { label: "◆ Mức dùng Claude (budget)", value: "set:budget", hint: this.cfg.orchBudget ?? "claude" },
       ...Object.entries(presets).map(([n, p]) => ({
         label: n + (this.cfg.presets[n] ? "" : c.dim(" (có sẵn)")),
         value: "use:" + n,
@@ -1843,6 +1917,36 @@ class App {
     const cur = this.cfg.preset ? "use:" + this.cfg.preset : undefined;
     const v = await pick("Orchestrator", items, cur, { allowCustom: false });
     if (!v) return "Giữ nguyên.";
+    if (v === "set:planner" || v === "set:executor") return this.chooseModel(v.slice(4) as "planner" | "executor", "");
+    if (v === "set:review") return this.pickEffort("review", "claude:haiku");
+    if (v === "set:lead") {
+      const ms = await this.models();
+      const lv = await pick(
+        "Model dẫn dắt (kiểu lead)",
+        [
+          { label: "auto", value: "auto", hint: "tiết kiệm: Haiku việc thường / Sonnet việc khó" },
+          { label: "planner", value: "planner", hint: `luôn dùng planner (${this.cfg.planner})` },
+          ...ms.map((m) => ({ label: m, value: m, hint: modelHint(m, false) })),
+        ],
+        this.cfg.leadModel ?? "auto",
+        { allowCustom: false },
+      );
+      return lv ? this.orchestratorMenu("lead " + lv) : "Giữ nguyên.";
+    }
+    if (v === "set:budget") {
+      const bv = await pick(
+        "Mức dùng Claude",
+        [
+          { label: "eco", value: "eco", hint: "agy dẫn dắt, chỉ hỏi Claude khi khó" },
+          { label: "claude", value: "claude", hint: "tiết kiệm token Claude (mặc định)" },
+          { label: "balanced", value: "balanced", hint: "lead Sonnet, effort medium" },
+          { label: "quality", value: "quality", hint: "lead = planner" },
+        ],
+        this.cfg.orchBudget ?? "claude",
+        { allowCustom: false },
+      );
+      return bv ? this.orchestratorMenu("budget " + bv) : "Giữ nguyên.";
+    }
     if (v.startsWith("use:")) return this.applyPreset(v.slice(4));
     if (v === "new") return this.presetWizard();
     if (v === "edit") {
@@ -2437,14 +2541,52 @@ class App {
     }
   }
 
-  effortCommand(arg: string): string {
-    const v = arg.trim().toLowerCase();
-    if (!v) return `Effort: ${c.bold(this.cfg.effort ?? "auto")} ${c.gray("· /effort " + EFFORTS.join("|") + "|auto (gửi --effort cho claude và agy)")}`;
-    if (v === "auto" || v === "default") this.cfg.effort = undefined;
-    else if ((EFFORTS as string[]).includes(v)) this.cfg.effort = v as Effort;
-    else return c.yellow(`Dùng /effort ${EFFORTS.join("|")}|auto`);
+  /** /effort [vai] [mức]: vai = chat|planner|executor|review (bỏ trống = mức chung cho mọi vai chưa đặt riêng). */
+  async effortCommand(arg: string): Promise<string> {
+    const ROLE: Record<string, EffortRole> = { chat: "model", model: "model", agent: "model", planner: "planner", lead: "planner", executor: "executor", helper: "executor", review: "review", reviewer: "review" };
+    const parts = arg.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const role = parts[0] && ROLE[parts[0]] ? ROLE[parts.shift()!] : undefined;
+    const v = parts[0];
+    if (!v) {
+      if (role && stdin.isTTY) return this.pickEffort(role, role === "model" ? this.cfg.model : role === "review" ? "claude:haiku" : this.cfg[role]);
+      return this.effortSummary();
+    }
+    if (!(v === "auto" || v === "default" || (EFFORTS as string[]).includes(v))) return c.yellow(`Dùng /effort [chat|planner|executor|review] ${EFFORTS.join("|")}|auto`);
+    const e = v === "auto" || v === "default" ? undefined : (v as Effort);
+    if (role) this.setEffort(role, e);
+    else this.cfg.effort = e;
     this.saveCfg();
-    return `Effort → ${this.cfg.effort ?? "auto (mặc định của CLI)"}`;
+    return role ? `Effort ${ROLE_NAME[role]} → ${e ?? "auto"}` : `Effort chung → ${e ?? "auto (mặc định của CLI)"}`;
+  }
+
+  setEffort(role: EffortRole, e: Effort | undefined): void {
+    const m = { ...(this.cfg.efforts ?? {}) };
+    if (e) m[role] = e;
+    else delete m[role];
+    this.cfg.efforts = Object.keys(m).length ? m : undefined;
+  }
+
+  effortSummary(): string {
+    const row = (r: EffortRole) => {
+      const own = this.cfg.efforts?.[r];
+      const def = r === "review" ? "low" : r === "planner" && this.leadActive() ? ((this.cfg.orchBudget ?? "claude") === "claude" ? "low" : "medium") : "auto";
+      return `  ${ROLE_NAME[r].padEnd(9)} ${c.bold(own ?? this.cfg.effort ?? def)}${own ? "" : c.gray(this.cfg.effort ? " (chung)" : " (mặc định)")}`;
+    };
+    return [`Effort (--effort gửi cho claude -p):`, ...EFFORT_ROLES.map(row), c.gray(`  /effort [vai] ${EFFORTS.join("|")}|auto · agy: mức nằm trong tên model`)].join("\n");
+  }
+
+  /** Bộ chọn effort cho một vai (sau khi chọn model Claude). */
+  async pickEffort(role: EffortRole, model: string): Promise<string> {
+    const cur = this.cfg.efforts?.[role] ?? "auto";
+    const items = [
+      { label: "auto", value: "auto", hint: this.cfg.effort ? `theo effort chung (${this.cfg.effort})` : "mặc định của Claude Code" },
+      ...EFFORTS.map((e) => ({ label: e, value: e, hint: EFFORT_HINT[e] })),
+    ];
+    const v = await pick(`Effort cho ${ROLE_NAME[role]} (${model.replace(/^claude:/, "")})`, items, cur, { allowCustom: false });
+    if (!v) return `Giữ effort ${ROLE_NAME[role]}: ${cur}`;
+    this.setEffort(role, v === "auto" ? undefined : (v as Effort));
+    this.saveCfg();
+    return `Effort ${ROLE_NAME[role]} → ${v}`;
   }
 
   /** /init: model đọc dự án (chỉ đọc) rồi viết AIC.md: luôn gửi kèm cho mọi model sau này. */
@@ -2727,7 +2869,7 @@ class App {
         out(c.bold("Phím tắt") + "\n" + SHORTCUTS.map((x) => "  " + x).join("\n") + "\n");
         break;
       case "effort":
-        out(this.effortCommand(arg) + "\n");
+        out((await this.effortCommand(arg)) + "\n");
         break;
       case "ledger":
       case "so": {
@@ -3351,3 +3493,26 @@ main().catch((e) => {
   console.error(c.red(`Lỗi: ${(e as Error).message}`));
   process.exit(1);
 });
+
+const ROLE_NAME: Record<EffortRole, string> = { model: "chat", planner: "planner", executor: "executor", review: "review" };
+const EFFORT_HINT: Record<Effort, string> = {
+  low: "nhanh, ít token nhất",
+  medium: "cân bằng",
+  high: "suy nghĩ kỹ hơn, tốn token hơn",
+  xhigh: "rất kỹ",
+  max: "tối đa, tốn hạn mức nhất",
+};
+
+/** Gợi ý ngắn cạnh tên model trong bộ chọn. */
+function modelHint(m: string, current: boolean): string {
+  const tag = current ? "đang dùng · " : "";
+  const id = m.replace(/^\w+:/, "");
+  if (m.startsWith("claude:")) {
+    if (/opus/.test(id)) return tag + "Claude Opus · mạnh nhất, tốn hạn mức nhất · chọn effort sau";
+    if (/sonnet/.test(id)) return tag + "Claude Sonnet · cân bằng · chọn effort sau";
+    if (/haiku/.test(id)) return tag + "Claude Haiku · nhanh, rẻ · chọn effort sau";
+    return tag + "Claude · chọn effort sau";
+  }
+  const lvl = id.match(/-(low|medium|high|xhigh|max)$/)?.[1];
+  return tag + "Antigravity" + (lvl ? ` · mức ${lvl}` : /orchestrator/.test(id) ? " · orchestrator" : "");
+}

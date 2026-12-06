@@ -66,6 +66,10 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
   let tabIdx = -1;
   let placeholderShown = false;
   let histMode = false;
+  /** Gợi ý đang được tô (↑/↓ khi danh sách đang mở); -1 = chưa chọn. */
+  let hl = -1;
+  /** Esc đóng danh sách gợi ý cho tới khi dòng thay đổi. */
+  let dismissed: string | null = null;
 
   const histSuggest = (q: string): Suggestion[] => {
     const ql = q.toLowerCase();
@@ -76,11 +80,19 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
   };
   const source = (l: string) => (histMode ? histSuggest(l) : o.suggest(l));
 
-  const render = (sel = -1) => {
+  /** Danh sách gợi ý đang hiện (cùng điều kiện với render). */
+  const visibleList = (): Suggestion[] => {
+    const line = rl.line ?? "";
+    if (line === "?" || (dismissed !== null && dismissed === line && !histMode)) return [];
+    if (!line && !histMode) return [];
+    return source(tabBase ?? line).slice(0, 50);
+  };
+
+  const render = (sel = hl) => {
     if (closed) return;
     const line = rl.line ?? "";
     const base = tabBase ?? line;
-    const list = source(base).slice(0, 50);
+    const list = dismissed !== null && dismissed === line && !histMode ? [] : source(base).slice(0, 50);
     const w = W() - 1;
     const lines: string[] = [c.gray("─".repeat(W()))];
     if (o.status) for (const s of o.status().split("\n")) lines.push(fit(s, w));
@@ -103,8 +115,8 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
         const desc = s.desc ? c.dim(s.desc) : "";
         lines.push(fit(i === sel ? c.cyan(`❯ ${label}`) + " " + desc : `  ${label} ${desc}`, w));
       }
-      if (list.length > MAX_SHOWN) lines.push(c.dim(`  … ${list.length} gợi ý · Tab để chọn`));
-      else if (sel < 0 && !histMode) lines.push(c.dim("  Tab để điền"));
+      if (list.length > MAX_SHOWN) lines.push(c.dim(`  … ${list.length} gợi ý · ↑↓ chọn · Enter/Tab điền · Esc đóng`));
+      else if (!histMode) lines.push(c.dim("  ↑↓ chọn · Enter/Tab điền · Esc đóng"));
     }
     const k = lines.length;
     const col = rl.getCursorPos().cols;
@@ -122,6 +134,64 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
     s += "\x1b8"; // về lại chỗ đang gõ
     stdout.write(s);
   };
+
+  const fill = (v: string) => {
+    rl.write(null, { ctrl: true, name: "e" });
+    rl.write(null, { ctrl: true, name: "u" });
+    rl.write(v);
+  };
+  // ↑/↓/Enter/Esc khi danh sách gợi ý đang mở: xử lý trước readline (không lật lịch sử)
+  // Node gọi phương thức nội bộ Symbol(_ttyWrite) chứ không phải rl._ttyWrite → bọc cả hai
+  const rlAny = rl as unknown as Record<string | symbol, any>;
+  let ttyKey: string | symbol = "_ttyWrite";
+  for (let p = Object.getPrototypeOf(rl); p; p = Object.getPrototypeOf(p)) {
+    const sym = Object.getOwnPropertySymbols(p).find((x) => x.description === "_ttyWrite");
+    if (sym) {
+      ttyKey = sym;
+      break;
+    }
+  }
+  const origTty = (rlAny[ttyKey] as (s: string, key: any) => void).bind(rl);
+  const passArrow = (str: string, key: any) => {
+    origTty(str, key); // ↑/↓ khi danh sách đóng: lật lịch sử như cũ
+    dismissed = rl.line ?? ""; // dòng lấy từ lịch sử: không bật danh sách để ↑/↓ tiếp tục lật lịch sử
+    hl = -1;
+    render();
+  };
+  const ttyWrite = (str: string, key: any = {}) => {
+    const list = closed ? [] : visibleList();
+    if (list.length && key.name === "escape" && !histMode) {
+      // Esc (Node báo kèm meta) đóng danh sách gợi ý
+      dismissed = rl.line ?? "";
+      hl = -1;
+      tabBase = null;
+      tabIdx = -1;
+      return render();
+    }
+    if (list.length && !key.ctrl && !key.meta) {
+      if (key.name === "up" || key.name === "down") {
+        const n = list.length;
+        hl = key.name === "down" ? (hl + 1) % n : hl <= 0 ? n - 1 : hl - 1;
+        return render(hl);
+      }
+      if ((key.name === "return" || key.name === "enter") && hl >= 0 && list[hl]) {
+        const v = list[hl]!.value;
+        const wasHist = histMode;
+        histMode = false;
+        tabBase = null;
+        tabIdx = -1;
+        hl = -1;
+        fill(v);
+        // lệnh cần tham số (kết thúc bằng dấu cách) hoặc đường dẫn @: điền rồi gõ tiếp; còn lại chạy luôn
+        if (!wasHist && (v.endsWith(" ") || v.endsWith("/"))) return render();
+        return origTty(str, key);
+      }
+    }
+    if ((key.name === "up" || key.name === "down") && !key.ctrl && !key.meta && !histMode && !closed) return passArrow(str, key);
+    return origTty(str, key);
+  };
+  rlAny[ttyKey] = ttyWrite;
+  rlAny._ttyWrite = ttyWrite;
 
   let saved = "";
   let signal: "interrupt" | "eof" | "expand" | "rewind" | null = null;
@@ -158,8 +228,12 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
       tabIdx = -1;
       return render();
     }
+    if (key.name === "up" || key.name === "down") return; // đã xử lý ở _ttyWrite (hoặc readline lật lịch sử)
     if (key.name === "tab") {
-      if (tabBase === null) tabBase = rl.line ?? "";
+      if (tabBase === null) {
+        tabBase = rl.line ?? "";
+        if (hl >= 0) tabIdx = hl - 1; // tiếp từ gợi ý đang tô
+      }
       const list = source(tabBase);
       if (list.length === 0) {
         tabBase = null;
@@ -168,13 +242,15 @@ export async function readLine(o: LineInputOptions): Promise<LineResult> {
       }
       tabIdx = key.shift ? (tabIdx - 1 + list.length) % list.length : (tabIdx + 1) % list.length;
       const v = list[tabIdx]!.value;
-      rl.write(null, { ctrl: true, name: "e" });
-      rl.write(null, { ctrl: true, name: "u" });
-      rl.write(v);
+      fill(v);
+      hl = tabIdx;
       return render(tabIdx);
     }
+    if (key.name === "escape") return;
     tabBase = null;
     tabIdx = -1;
+    hl = -1;
+    if (dismissed !== null && dismissed !== (rl.line ?? "")) dismissed = null;
     render();
   };
 

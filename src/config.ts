@@ -58,6 +58,8 @@ export interface Config {
   claudeCompat: boolean;
   /** Mức suy nghĩ gửi cho claude/agy (--effort); trống = mặc định của CLI. */
   effort?: Effort;
+  /** Effort riêng từng vai (ưu tiên hơn effort chung): chat/agent, planner (cả lead), executor, review (người duyệt). */
+  efforts?: Partial<Record<EffortRole, Effort>>;
   /** Orchestrator: số lần sửa tối đa khi người duyệt chấm chưa đạt. */
   reviewRounds: number;
   /** Chat: tự soát câu trả lời bằng model nhỏ (auto = chỉ khi có code hoặc trả lời dài). */
@@ -83,6 +85,8 @@ export interface Config {
 
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 export const EFFORTS: Effort[] = ["low", "medium", "high", "xhigh", "max"];
+export type EffortRole = "model" | "planner" | "executor" | "review";
+export const EFFORT_ROLES: EffortRole[] = ["model", "planner", "executor", "review"];
 
 export type Style = "ngan" | "vua" | "chi-tiet";
 export const STYLE_PROMPT: Record<Style, string> = {
