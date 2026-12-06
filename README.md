@@ -1,4 +1,4 @@
-# ai-centralize (v0.13)
+# ai-centralize (v0.13.1)
 
 CLI chat trong terminal kiểu Claude Code, chọn được model của **Claude** và **Gemini** (dùng hạn mức gói Pro, không API key):
 
@@ -272,7 +272,14 @@ Chi phí thêm:
 ## Skill và plugin
 
 Dùng chung định dạng với Claude Code, nên skill/plugin viết cho Claude Code dùng được luôn, với **cả Claude lẫn Gemini (agy)**:
-nội dung skill được đưa vào prompt; ở chế độ agent, model tự đọc `SKILL.md` khi yêu cầu khớp mô tả (như Claude Code).
+nội dung skill được đưa vào prompt. Ở chế độ agent, model tự đọc `SKILL.md` khi yêu cầu khớp mô tả (như Claude Code).
+
+**Gọi skill bằng `/tên-skill` luôn chạy bằng agent** (từ 0.13.1), dù đang ở chế độ chat hay orchestrator:
+- Model ở chat và orchestrator không có tool, nên skill cần chạy script hay đọc file sẽ không làm được.
+- Lượt gọi skill chạy bằng `claude` có tool, và hỏi trước khi chạy lệnh hoặc sửa file. Xong lượt đó, aic quay về chế độ cũ.
+- Nếu skill thuộc plugin, aic nạp plugin bằng `--plugin-dir`. Nhờ vậy Claude Code tự chạy hook của plugin (SessionStart, PreToolUse…), ví dụ hook nạp đường dẫn repo và memory của ai-knowledge-hub.
+- Thư mục của skill/plugin được thêm bằng `--add-dir`.
+- Máy không có `claude` thì skill chạy theo chế độ hiện tại như trước.
 
 ```bash
 aic skills add anthropics/skills docx pdf        # cài skill từ GitHub (owner/repo[/đường/dẫn], URL, thư mục)

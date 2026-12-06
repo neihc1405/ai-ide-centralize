@@ -49,6 +49,8 @@ export interface AgentTurnOptions {
   onBeforeEdit?: (path: string) => void;
   /** Chế độ plan: duyệt kế hoạch (ExitPlanMode). */
   approvePlan?: (plan: string) => Promise<PlanDecision>;
+  /** Plugin nạp cho lượt này (--plugin-dir): Claude Code tự chạy hook (SessionStart, PreToolUse…) của plugin. */
+  pluginDirs?: string[];
   /** Thư mục thêm ngoài thư mục làm việc (--add-dir). */
   addDirs?: string[];
 }
@@ -180,6 +182,7 @@ export async function runAgentTurn(o: AgentTurnOptions): Promise<AgentTurnResult
   if (o.effort) args.push("--effort", o.effort);
   if (o.perm === "plan") args.push("--permission-mode", "plan");
   for (const d of o.addDirs ?? []) args.push("--add-dir", d);
+  for (const d of o.pluginDirs ?? []) args.push("--plugin-dir", d);
   let perm: AgentPerm = o.perm;
 
   const child = track(spawn(bin, args, { cwd: o.cwd, env: subscriptionOnlyEnv(), stdio: ["pipe", "pipe", "pipe"] }));

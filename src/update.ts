@@ -101,7 +101,7 @@ const CHECK_FILE = () => join(CONFIG_DIR, "update-check.json");
 export function updateNotice(current: string): string | undefined {
   const info = installInfo();
   if (!info || process.env.AIC_NO_UPDATE_CHECK) return undefined;
-  let cache: { at: number; latest?: string; remoteSha?: string } = { at: 0 };
+  let cache: { at: number; latest?: string; remoteSha?: string; head?: string; version?: string } = { at: 0 };
   try {
     cache = JSON.parse(readFileSync(CHECK_FILE(), "utf8"));
   } catch {
@@ -115,11 +115,17 @@ export function updateNotice(current: string): string | undefined {
       /* bỏ qua */
     }
   };
-  const stale = Date.now() - cache.at > 24 * 3600 * 1000;
   const git = existsSync(join(APP_DIR, ".git"));
+  const head = git ? spawnSync("git", ["-C", APP_DIR, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout?.trim() : undefined;
+  // vừa cập nhật (commit/phiên bản đang chạy khác lúc kiểm tra) thì kết quả cũ không còn đúng: bỏ, kiểm tra lại
+  const moved =
+    (git && cache.remoteSha && !cache.head) || // kết quả kiểu cũ (trước 0.13.1) không ghi commit lúc kiểm tra
+    (cache.head && head && cache.head !== head) ||
+    (cache.version && cache.version !== current);
+  if (moved) cache = { at: 0 };
+  const stale = Date.now() - cache.at > 24 * 3600 * 1000;
 
   if (git) {
-    const head = spawnSync("git", ["-C", APP_DIR, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout?.trim();
     if (stale) {
       const child = spawn("git", ["-C", APP_DIR, "ls-remote", "origin", `refs/heads/${info.branch}`], {
         stdio: ["ignore", "pipe", "ignore"],
@@ -132,17 +138,21 @@ export function updateNotice(current: string): string | undefined {
       child.on("close", (code) => {
         clearTimeout(timer);
         const sha = outS.trim().split(/\s+/)[0];
-        if (code === 0 && sha) save({ remoteSha: sha });
+        if (code === 0 && sha) save({ remoteSha: sha, head, version: current });
       });
       child.unref();
     }
-    return cache.remoteSha && head && cache.remoteSha !== head ? `commit ${cache.remoteSha.slice(0, 7)}` : undefined;
+    if (!cache.remoteSha || !head || cache.remoteSha === head) return undefined;
+    // commit trên GitHub đã nằm trong lịch sử bản đang chạy (cũ hơn hoặc bằng): không phải bản mới
+    const anc = spawnSync("git", ["-C", APP_DIR, "merge-base", "--is-ancestor", cache.remoteSha, head], { stdio: "ignore" });
+    if (anc.status === 0) return undefined;
+    return `commit ${cache.remoteSha.slice(0, 7)}`;
   }
 
   if (stale) {
     fetch(`${RAW}/${info.branch}/package.json`, { signal: AbortSignal.timeout(3000) })
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
-      .then((pkg: any) => save({ latest: String(pkg.version ?? "") }))
+      .then((pkg: any) => save({ latest: String(pkg.version ?? ""), version: current }))
       .catch(() => {});
   }
   return cache.latest && newer(cache.latest, current) ? cache.latest : undefined;

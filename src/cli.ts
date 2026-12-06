@@ -72,7 +72,7 @@ import {
 } from "./ledger.js";
 import { CONFIG_DIR, EFFORTS, type Effort } from "./config.js";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { UsageTracker } from "./usage.js";
 import { runAgentTurn, toolPreview, toolTitle, type Decision, type PlanDecision } from "./agent.js";
 import { runInstaller, updateNotice } from "./update.js";
@@ -546,7 +546,7 @@ class App {
     }
   }
 
-  async agent(input: string): Promise<void> {
+  async agent(input: string, extra: { pluginDirs?: string[]; addDirs?: string[] } = {}): Promise<void> {
     const prompt = this.prepare(input);
     const model = this.agentModel();
     const label = `agent ${model}`;
@@ -584,7 +584,8 @@ class App {
       rules: this.cfg.permissions,
       onBeforeEdit: (p) => this.cps().backup(p),
       approvePlan: (p) => this.approvePlan(p),
-      addDirs: this.addDirs,
+      addDirs: [...this.addDirs, ...(extra.addDirs ?? [])],
+      pluginDirs: extra.pluginDirs,
     });
     if (res.perm !== this.cfg.agentPerm) {
       this.cfg.agentPerm = res.perm;
@@ -893,8 +894,23 @@ class App {
   /** Gọi skill hoặc lệnh tuỳ chỉnh: đưa nội dung vào prompt rồi chạy theo chế độ hiện tại. */
   async invoke(it: Invocable, args: string): Promise<void> {
     out(`\n${"●"} ${it.kind === "skill" ? "Skill" : "Lệnh"} ${c.bold(it.name)} ${c.gray(`(${it.origin})`)}\n`);
-    const prompt = buildInvocation(it, args, this.cfg.mode === "agent");
-    await this.withAbort(() => this.runByMode(prompt), true);
+    // Skill/lệnh thường cần chạy script, đọc file và dựa vào hook của plugin (SessionStart…).
+    // Chat/orchestrator gọi model không có tool, nên lượt này chạy bằng agent (claude có tool, hỏi trước khi chạy lệnh/sửa file),
+    // nạp plugin bằng --plugin-dir để Claude Code tự chạy hook của plugin, và cho đọc thư mục skill.
+    const claudeOk = this.registry.providers.some((p) => p.id === "claude" && p.isConfigured());
+    if (!claudeOk) {
+      const prompt = buildInvocation(it, args, false);
+      await this.withAbort(() => this.runByMode(prompt), true);
+      return;
+    }
+    if (this.cfg.mode !== "agent")
+      out(c.gray(`  ⎿ Skill cần chạy lệnh/đọc file: lượt này chạy ở chế độ agent (${this.agentModel()}, hỏi trước khi chạy lệnh hoặc sửa file)\n`));
+    const prompt = buildInvocation(it, args, true);
+    const dir = it.kind === "skill" ? it.dir : dirname(it.file);
+    await this.withAbort(
+      () => this.agent(prompt, { pluginDirs: it.pluginRoot ? [it.pluginRoot] : [], addDirs: [it.pluginRoot ?? dir] }),
+      true,
+    );
   }
 
   /** Tải sẵn danh sách model để gợi ý khi gõ. */
