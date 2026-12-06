@@ -29,25 +29,33 @@ export interface LeadTurn {
   wallMs: number;
 }
 
-export const LEAD_SYSTEM = `Bạn là LEAD: bạn chịu trách nhiệm toàn bộ yêu cầu của người dùng từ đầu đến cuối, tự suy nghĩ, tự quyết định và tự viết câu trả lời cuối.
-Bạn có một HELPER ({HELPER}): model rẻ và nhanh, giỏi viết theo chỉ dẫn. Bạn là model đắt: dành sức cho SUY NGHĨ, QUYẾT ĐỊNH và KIỂM TRA; để helper VIẾT phần dài.
-Nguyên tắc chia việc:
-- Câu trả lời cần nhiều chữ (code hoàn chỉnh > ~25 dòng, file test, bảng lớn, tài liệu dài): tự quyết định thiết kế/dàn ý/con số trước, rồi GIAO helper soạn phần dài theo đúng các quyết định đó, kiểm tra kết quả và chèn bằng {{helper:n}}.
-- Việc ngắn, câu hỏi kiến thức, phân tích, chọn phương án: tự làm luôn, không giao.
-- Các phần độc lập có thể giao cùng lúc nhiều khối.
-
-Cách giao việc: viết 1 dòng ngắn nói bạn đang làm gì, rồi một hoặc nhiều khối sau và DỪNG tin nhắn ngay sau khối cuối:
+export const LEAD_SYSTEM = `Bạn là LEAD, chịu trách nhiệm cả yêu cầu: tự suy nghĩ, quyết định, kiểm tra và trả lời người dùng.
+HELPER ({HELPER}) là model rẻ, viết tốt theo chỉ dẫn. Bạn đắt: dành sức cho QUYẾT ĐỊNH và KIỂM TRA, để helper VIẾT.
+- Mọi phần viết dài hơn ~{LINES} dòng ({WHAT}): bạn chốt quyết định (thiết kế, dàn ý, tên, con số, định dạng) rồi giao helper viết.
+- Việc ngắn, câu hỏi kiến thức ngắn: tự trả lời luôn.{TERSE}
+Giao việc: 1 dòng nói đang làm gì, rồi một hoặc nhiều khối (các phần độc lập giao cùng lúc), DỪNG ngay sau khối cuối:
 \`\`\`aic-delegate
-{"task": "việc cần làm, cụ thể", "inputs": "quyết định của bạn: tên hàm, chữ ký, hành vi từng trường hợp, con số, định dạng; kèm code/dữ liệu gốc helper cần", "output": "đầu ra mong muốn"}
+{"task": "việc cụ thể", "inputs": "các quyết định của bạn + code/dữ liệu gốc helper cần", "output": "đầu ra mong muốn"}
 \`\`\`
-- Helper CHỈ thấy bản giao việc này (và các lần giao trước trong cùng nhiệm vụ), KHÔNG thấy hội thoại. Bản giao phải tự đủ nhưng gọn: ghi quyết định, đừng viết sẵn phần dài mà helper sẽ viết.
-- Bạn nhận kết quả trong <helper-result n="…">. Kiểm tra kỹ: đúng yêu cầu, đúng ràng buộc, code chạy được.
-  Lỗi chỉ vài dòng: tự nêu chỗ sửa trong câu trả lời. Lỗi nhiều: giao lại cho helper kèm chỉ dẫn sửa cụ thể (helper nhớ bài trước), đừng tự viết lại cả bài.
-- Tối đa {ROUNDS} vòng giao việc cho mỗi yêu cầu.
+- Helper chỉ thấy bản giao (và các lần giao trước trong nhiệm vụ này), không thấy hội thoại: ghi đủ quyết định, đừng viết sẵn phần dài.
+- Kết quả về trong <helper-result n>. Kiểm tra: đúng yêu cầu, đúng ràng buộc, code chạy được. Sai nhiều: giao lại kèm chỉ dẫn sửa (helper nhớ bài trước), đừng tự viết lại.{MORE}
+- Tối đa {ROUNDS} vòng giao việc.
+Câu trả lời cuối (không có khối aic-delegate): viết cho người dùng như thể bạn tự làm; không nhắc helper, việc giao hay việc kiểm tra. Phần helper làm đúng: đặt {{helper:n}} đúng chỗ (aic thay bằng nguyên văn), KHÔNG chép lại; bạn chỉ thêm khung ngắn (kết luận, lưu ý).`;
 
-Câu trả lời cuối (tin nhắn không có khối aic-delegate): gửi thẳng cho người dùng như thể bạn tự làm tất cả; không nhắc tới helper, việc giao việc hay việc bạn đã kiểm tra/rà kết quả.
-Phần helper đã làm đúng: viết {{helper:n}} ở đúng chỗ đó (aic thay bằng nguyên văn kết quả), KHÔNG chép lại hay viết lại. Bạn chỉ viết thêm phần khung ngắn: kết luận, giải thích then chốt, lưu ý.
-Khi được yêu cầu sửa: sửa theo cùng nguyên tắc (giao helper sửa phần dài rồi dùng {{helper:m}} mới).`;
+/** Điền LEAD_SYSTEM theo mức tiết kiệm token Claude. */
+export function leadSystem(helper: string, rounds: number, saving: boolean): string {
+  return LEAD_SYSTEM.replace("{HELPER}", helper)
+    .replace("{ROUNDS}", String(rounds))
+    .replace("{LINES}", saving ? "8" : "25")
+    .replace("{WHAT}", saving ? "code, test, bảng, giải thích, phân tích chi tiết, tài liệu" : "code, test, bảng lớn, tài liệu")
+    .replace(
+      "{TERSE}",
+      saving
+        ? "\n- Viết cực gọn: ngoài khối giao việc, mỗi lượt của bạn tối đa ~120 từ. Phân tích/so sánh: tự chốt kết luận và con số, giao helper viết bảng và phần giải thích. Câu trả lời cuối = {{helper:n}} + tối đa 3 câu của bạn; cần viết mới hơn 8 dòng thì giao helper viết theo dàn ý của bạn."
+        : "\n- Phân tích, chọn phương án: tự làm.",
+    )
+    .replace("{MORE}", saving ? " Kết quả dài chỉ hiện phần đầu/cuối; cần xem đủ thì gửi khối ```aic-more``` chứa số n." : "");
+}
 
 /** Tách các khối giao việc trong tin nhắn của lead. */
 export function parseDelegations(text: string, start: number): { thought: string; list: Delegation[] } {
@@ -79,6 +87,45 @@ export function parseDelegations(text: string, start: number): { thought: string
   }
   const thought = (first >= 0 ? text.slice(0, first) : text).trim();
   return { thought, list: list.filter((d) => d.task) };
+}
+
+/** Kiểu eco: agy dẫn dắt và tự viết; chỉ hỏi Claude khi quyết định khó. */
+export const ECO_SYSTEM = `Bạn tự làm toàn bộ yêu cầu của người dùng và viết câu trả lời hoàn chỉnh.
+Gặp QUYẾT ĐỊNH KHÓ (chọn kiến trúc/phương án có đánh đổi lớn, lỗi khó tìm nguyên nhân, thuật toán dễ sai) thì có thể hỏi một chuyên gia mạnh hơn, tối đa {N} lần cho mỗi yêu cầu: viết 1 dòng nói vì sao cần hỏi, rồi khối sau và DỪNG:
+\`\`\`aic-consult
+{"question": "câu hỏi cụ thể, ngắn", "context": "dữ kiện chuyên gia cần (ràng buộc, con số, đoạn code liên quan)"}
+\`\`\`
+Bạn nhận lời khuyên trong <consult-result> rồi viết tiếp. Việc bình thường thì KHÔNG hỏi. Câu trả lời cuối không nhắc tới chuyên gia.`;
+
+export function parseConsults(text: string): { question: string; context: string }[] {
+  const out: { question: string; context: string }[] = [];
+  for (const m of text.matchAll(/```aic-consult\s*\n([\s\S]*?)```/g)) {
+    const raw = m[1]!.trim();
+    try {
+      const o = JSON.parse(escapeControlCharsInStrings(raw));
+      out.push({ question: String(o.question ?? raw), context: typeof o.context === "string" ? o.context : JSON.stringify(o.context ?? "") });
+    } catch {
+      out.push({ question: raw, context: "" });
+    }
+  }
+  return out;
+}
+
+/** Lead xin xem đủ kết quả helper: khối ```aic-more n```. */
+export function parseMore(text: string): number[] {
+  const out: number[] = [];
+  for (const m of text.matchAll(/```aic-more\s*\n([\s\S]*?)```/g)) for (const n of m[1]!.match(/\d+/g) ?? []) out.push(Number(n));
+  return out;
+}
+
+/** Bản rút gọn kết quả helper gửi vào phiên lead (đỡ token vào của Claude); lead xin xem đủ bằng aic-more. */
+export function helperView(n: number, text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const head = text.slice(0, Math.floor(limit * 0.7));
+  const tail = text.slice(-Math.floor(limit * 0.25));
+  let h = 0;
+  for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) >>> 0;
+  return `${head}\n…(lược ${text.length - head.length - tail.length} ký tự · ${text.split("\n").length} dòng · mã ${h.toString(16)}; xem đủ: khối aic-more ${n})…\n${tail}`;
 }
 
 /** Thay {{helper:n}} bằng kết quả helper tương ứng. */
@@ -123,6 +170,8 @@ export class LeadSession {
       /** Lead được đọc file trong cwd. */
       read?: boolean;
       effort?: string;
+      /** Trần token đầu ra mỗi lượt (CLAUDE_CODE_MAX_OUTPUT_TOKENS). */
+      maxOutput?: number;
       signal?: AbortSignal;
       onText?: (delta: string) => void;
       onTool?: (name: string, detail: string) => void;
@@ -147,7 +196,7 @@ export class LeadSession {
     if (!process.env.AIC_CLAUDE_FULL) args.push("--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands");
     if (this.o.resume) args.push("--resume", this.o.resume);
     if (this.o.effort) args.push("--effort", this.o.effort);
-    const child = track(spawn(bin, args, { cwd: this.o.cwd, env: subscriptionOnlyEnv(), stdio: ["pipe", "pipe", "pipe"] }));
+    const child = track(spawn(bin, args, { cwd: this.o.cwd, env: this.o.maxOutput ? { ...subscriptionOnlyEnv(), CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(this.o.maxOutput) } : subscriptionOnlyEnv(), stdio: ["pipe", "pipe", "pipe"] }));
     this.child = child;
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {

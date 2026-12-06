@@ -1,4 +1,4 @@
-# ai-centralize (v0.11)
+# ai-centralize (v0.12)
 
 CLI chat trong terminal kiểu Claude Code, chọn được model của **Claude** và **Gemini** (dùng hạn mức gói Pro, không API key):
 
@@ -334,6 +334,52 @@ Giám khảo chấm lead tốt hơn ở cả 3 việc. Riêng câu hỏi tiếp 
 `eval/handoff-eval.py` (2 bài orchestrator đổi model giữa chừng, chạy 3 lần): pipeline 6/6. Lead 5/6: một lần Haiku (planner của bài) từ chối nhầm, nay tự chuyển sang pipeline.
 Chạy lại eval: `STYLE=lead|pipeline python3 eval/handoff-eval.py <dist/cli.js> <tag>`.
 
+### Mức dùng Claude (0.12): `/orchestrator budget eco|claude|balanced|quality`
+
+Lead ở 0.11 tự viết nhiều nên tốn token Claude. Từ 0.12, mặc định là `claude`, tức tiết kiệm token Claude:
+
+- **Chọn model lead theo độ khó.**
+  - Việc thường (viết code theo mô tả, câu hỏi ngắn) do **Haiku** dẫn.
+  - Việc cần suy luận (so sánh, phân tích, thiết kế, gỡ lỗi, yêu cầu dài) do **Sonnet** dẫn.
+  - Đang có phiên Sonnet thì nối tiếp phiên đó, vì đọc từ cache rẻ.
+- **Lead chỉ quyết định và kiểm tra.** Lead chạy effort low, trần 4000 token output mỗi lượt, mỗi lượt khoảng 120 từ. Mọi phần viết dài hơn khoảng 8 dòng (code, test, bảng, giải thích) đều giao cho agy. Câu trả lời cuối gồm `{{helper:n}}` và vài câu của lead.
+- **Kết quả helper gửi vào lead ở dạng rút gọn** (phần đầu và phần cuối, kèm mã kiểm). Lead cần xem đủ thì xin bằng khối `aic-more`.
+- **Kiểm tra code không tốn token:** aic kiểm cú pháp trên máy (`py_compile`, `node --check`, `sh -n`, JSON). Lỗi thì lead giao sửa.
+- **Duyệt độc lập** chỉ chạy khi có code dài (từ 25 dòng). Haiku chỉ trả đạt/không đạt kèm tối đa 3 lỗi ngắn.
+- **Việc phụ chạy bằng agy:** cập nhật sổ, tóm tắt, bàn giao chạy bằng executor agy thay vì Haiku.
+
+Các mức khác:
+- `eco`: agy dẫn dắt trong một hội thoại agy liên tục và tự viết hết. agy chỉ hỏi Claude (Sonnet, câu trả lời tối đa 150 từ, tối đa 2 lần) khi gặp quyết định khó, kèm Haiku duyệt code dài.
+- `balanced`: Sonnet dẫn, effort medium, Haiku duyệt khi có code hoặc ràng buộc.
+- `quality`: như 0.11.
+
+Dòng trạng thái hiện token Claude của lượt trước (vào, cache, ra).
+
+**Đo lại tuần tự** cùng 3 việc của 0.11, ngày 06/12, chạy lần lượt 0.10 → 0.11 → 0.12 → eco. Planner Opus, executor gemini-4-hydrogen-low.
+
+| | Claude vào / cache / ra | Chi phí Claude quy đổi | agy vào / cache / ra | Thời gian | Hạn mức 5h |
+|---|---|---|---|---|---|
+| 0.10 pipeline | 19.6k / 2.4k / 5.2k | 182 m$ | 86k / 0 / 7.8k | 131s | 51% → 50% |
+| 0.11 lead | 34.1k / 46.7k / 16.3k | 131 m$ | 14k / 117k / 9.8k | 198s | 50% → 49% |
+| **0.12 (`claude`)** | **20.8k / 20.1k / 5.4k** | **47 m$ (−74% so với 0.10)** | 11k / 62k / 5.9k | **98s** | 49% → 49% |
+| 0.12 `eco` | 6.5k / 0 / 1.8k (chỉ Haiku duyệt) | 2 m$ | 30k / 59k / 4.5k* | ≈ 74s | 49% → 49% |
+
+\* Số của eco cộng cả 3 việc.
+
+Chi phí quy đổi theo giá API: Opus $4/$20, Sonnet $2/$10, Haiku $0.1/$0.5 cho mỗi triệu token vào/ra. Hạn mức 5h chỉ hiện số nguyên phần trăm, nên chênh dưới 1% không đo được.
+
+**Giám khảo mù** (Opus, tổng /150):
+- 0.10 128, 0.12 129.
+- 0.11 131, 0.12 132.
+- 0.10 130, eco 137.
+- 0.12 136, eco 132. eco yếu hơn ở việc phân tích.
+
+Nói cách khác, chất lượng ngang nhau trong sai số của giám khảo.
+
+**handoff-eval** (2 bài, mỗi kiểu chạy 3 lần):
+- 0.12 đạt 6/6. Haiku dẫn: Claude khoảng 12k vào, 0.5–1.1k ra; mất 30–49s.
+- eco đạt 6/6, không tốn token Claude, mất 15–55s.
+
 ### Kiểu pipeline (như 0.10)
 
 Khi chạy, mỗi bước là một dòng cập nhật tại chỗ (○ chờ · ✻ đang chạy · ✓ xong); xong thì thu gọn còn
@@ -374,6 +420,7 @@ src/
   orchestrator.ts    planner → executor → tổng hợp → duyệt
   liveblock.ts       khối tiến trình cập nhật tại chỗ, thu gọn khi xong
   viewer.ts          màn hình chi tiết mở/thu gọn (Ctrl+O)
+  codecheck.ts       kiểm cú pháp khối code trên máy (py_compile, node --check, sh -n, JSON)
   lead.ts            orchestrator kiểu lead: phiên claude liên tục, giao việc aic-delegate, {{helper:n}}
   agent.ts           chế độ agent (claude -p, hỏi phép từng thao tác, plan mode, danh sách việc)
   checkpoint.ts      điểm khôi phục file cho /rewind

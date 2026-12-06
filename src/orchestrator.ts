@@ -97,6 +97,10 @@ Chỉ bắt lỗi thật, bỏ qua văn phong và độ dài. Trả lời DUY NH
 pass = true khi score ≥ 8 và không có lỗi nghiêm trọng. replan = true chỉ khi cách tiếp cận sai từ gốc, phải làm lại từ đầu.
 Nếu có danh sách RÀNG BUỘC của người dùng: kiểm TỪNG ràng buộc; vi phạm bất kỳ ràng buộc nào thì pass = false, score ≤ 6, issue ghi "Vi phạm [Cx]: …".`;
 
+/** Duyệt gọn (tiết kiệm token): chỉ đạt/không đạt + lỗi ngắn. */
+export const REVIEW_SHORT = `Duyệt câu trả lời: chỉ bắt lỗi THẬT (sai kiến thức/logic, thiếu ý được yêu cầu, code lỗi cú pháp/import/trường hợp biên, vi phạm ràng buộc). Bỏ qua văn phong.
+Trả lời DUY NHẤT một JSON một dòng: {"pass": boolean, "score": 0-10, "issues": ["tối đa 3 lỗi, mỗi lỗi ≤ 15 từ"]}. Không giải thích thêm.`;
+
 const FIX_SYSTEM = `Bạn sửa câu trả lời theo nhận xét của người duyệt. Trả về BẢN HOÀN CHỈNH đã sửa cho người dùng (giữ nguyên phần đúng, không bình luận, không nhắc đến việc duyệt hay sửa). Dùng markdown khi cần.`;
 
 const LAST_STEP = `\n\nĐây là BƯỚC CUỐI: viết câu trả lời hoàn chỉnh cho người dùng, gộp kết quả các bước trước (giữ nguyên code, lệnh, số liệu), không nhắc đến "bước", "planner" hay "executor".`;
@@ -131,6 +135,10 @@ export function parseReview(text: string): Review {
 
 /** Câu trả lời ngắn, không có code: không cần tốn một lượt duyệt. */
 export const reviewWorthy = (answer: string) => /```/.test(answer) || answer.length > 400;
+
+/** Số dòng code trong các khối ``` của câu trả lời. */
+export const codeLines = (answer: string) =>
+  [...answer.matchAll(/```[^\n]*\n([\s\S]*?)```/g)].reduce((a, m) => a + m[1]!.split("\n").filter((l) => l.trim()).length, 0);
 
 /** Mô tả kết quả duyệt một dòng. */
 export const reviewLine = (r: Review) =>

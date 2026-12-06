@@ -17,13 +17,20 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import * as rlp from "node:readline/promises";
-import { parseReview, REVIEW_SYSTEM, reviewLine, reviewMarkdown, reviewWorthy, runOrchestrated, stepLabel, type Phase, type Plan } from "./orchestrator.js";
+import { codeLines, parseReview, REVIEW_SHORT, REVIEW_SYSTEM, reviewLine, reviewMarkdown, reviewWorthy, runOrchestrated, stepLabel, type Phase, type Plan } from "./orchestrator.js";
 
 /** Câu hỏi ngắn, không phải việc viết/sửa/thiết kế: bỏ bước lập kế hoạch (đỡ 1 lượt model mạnh). */
 function isSimpleTask(task: string): boolean {
   const t = task.trim();
   if (t.length > 90 || t.includes("\n") || t.includes("```")) return false;
   return !/(viết|tạo|code|script|hàm|class|so sánh|phân tích|thiết kế|kế hoạch|refactor|sửa|tối ưu|triển khai|deploy|các bước|hướng dẫn|giải thích chi tiết|write|build|implement|design|compare|fix)/i.test(t);
+}
+/** Việc cần suy luận nhiều (phân tích, thiết kế, gỡ lỗi…): lead dùng model mạnh hơn khi tiết kiệm token Claude. */
+export function isComplexTask(task: string): boolean {
+  const t = task.trim();
+  if (t.length > 600) return true;
+  if ((t.match(/(^|\n)\s*(\d+[.)]|[-*•])\s/g) ?? []).length >= 4) return true;
+  return /(so sánh|phân tích|thiết kế|kiến trúc|đánh giá|chiến lược|tối ưu|gỡ lỗi|debug|nguyên nhân|vì sao|tại sao|refactor|trade-?off|đánh đổi|chọn giữa|migrat|bảo mật|security|hiệu năng|performance|compare|design|architect|analy[sz]|root cause)/i.test(t);
 }
 import { MarkdownStream, renderMarkdown } from "./markdown.js";
 import { Spinner } from "./spinner.js";
@@ -34,7 +41,8 @@ import { pick } from "./picker.js";
 import { c, cols, fit, fmtNum, fmtSec, out, promptBar, turnFooter } from "./ui.js";
 import { quotaLeft, quotaLine, quotaReport, refreshAgy } from "./quota.js";
 import { Checkpoints } from "./checkpoint.js";
-import { expandHelperRefs, helperBrief, LEAD_SYSTEM, leadCwd, LeadSession, parseDelegations, type LeadTurn } from "./lead.js";
+import { ECO_SYSTEM, expandHelperRefs, helperBrief, parseConsults, helperView, leadCwd, LeadSession, leadSystem, parseDelegations, parseMore, type LeadTurn } from "./lead.js";
+import { checkCode } from "./codecheck.js";
 import { customStyles, newStyle, stylePrompt } from "./styles.js";
 import { suggestRule } from "./permrules.js";
 import { notify, runCommand, runHooks } from "./hooks.js";
@@ -235,6 +243,8 @@ class App {
 
   /** Model rẻ để tóm tắt nền: claude:haiku nếu có Claude, không thì executor. */
   cheapRef(): ModelRef {
+    // tiết kiệm token Claude trong orchestrator: việc phụ (sổ, tóm tắt, duyệt) chạy bằng executor agy
+    if (this.cfg.mode === "orchestrator" && this.cfg.orchBudget === "claude" && this.cfg.executor.startsWith("agy:")) return this.ref(this.cfg.executor);
     try {
       const r = this.ref("claude:haiku");
       if (r.provider.isConfigured()) return r;
@@ -360,7 +370,7 @@ class App {
         : this.cfg.mode === "orchestrator"
           ? c.yellow(
               this.leadActive()
-                ? `⏵⏵ orchestrator${this.cfg.preset ? " " + this.cfg.preset : ""} · lead ${formatRef(this.leadRef())} · helper ${this.cfg.executor}`
+                ? `⏵⏵ orchestrator${this.cfg.preset ? " " + this.cfg.preset : ""} · lead ${this.leadLabel()} · helper ${this.cfg.executor} · ${this.cfg.orchBudget ?? "claude"}`
                 : `⏵⏵ orchestrator${this.cfg.preset ? " " + this.cfg.preset : ""} · ${this.cfg.planner} → ${this.cfg.executor}`,
             )
           : this.cfg.agentPerm === "edit"
@@ -371,7 +381,15 @@ class App {
     const effort = this.cfg.effort ? c.gray(` · effort ${this.cfg.effort}`) : "";
     const ctx = this.history.length ? ` · ~${fmtNum(this.contextTokens())} token` : "";
     this.refreshStatusLine();
-    return `  ${mode}${effort} ${c.gray("(shift+tab đổi)")}\n` +
+    const cl = this.tracer.last.filter((e) => e.model.startsWith("claude:"));
+    const ct = cl.length
+      ? c.gray(
+          ` · Claude lượt trước: vào ${fmtNum(cl.reduce((a, e) => a + e.inputTokens, 0))} · cache ${fmtNum(cl.reduce((a, e) => a + (e.cachedTokens ?? 0), 0))} · ra ${fmtNum(cl.reduce((a, e) => a + e.outputTokens, 0))}`,
+        )
+      : this.tracer.last.length
+        ? c.gray(" · Claude lượt trước: 0")
+        : "";
+    return `  ${mode}${effort} ${c.gray("(shift+tab đổi)")}${ct}\n` +
       `  ${c.gray("▣ " + this.ws.name + ctx + " ·")} ${quotaLine(this.modelsInUse())}` +
       (this.customStatus ? `\n  ${this.customStatus}` : "");
   }
@@ -951,7 +969,7 @@ class App {
         (this.addDirs.length ? c.gray(` · thêm ${this.addDirs.length} thư mục`) : ""),
       `Style:    ${this.cfg.style} · dự phòng ${this.cfg.fallback} · thông báo ${this.cfg.notify ? `≥${this.cfg.notifyAfter}s` : "tắt"}${this.cfg.statusLine ? " · statusline" : ""}`,
       `Orchestrator${this.cfg.preset ? ` (preset ${c.bold(this.cfg.preset)})` : ""}:`,
-      `  Kiểu:     ${this.leadActive() ? `lead (${formatRef(this.leadRef())} dẫn dắt, giao việc cho executor)` : "pipeline"} ${c.gray("· /orchestrator style lead|pipeline")}`,
+      `  Kiểu:     ${this.leadActive() ? `lead (${this.leadLabel()} dẫn dắt, giao việc cho executor · mức ${this.cfg.orchBudget ?? "claude"})` : "pipeline"} ${c.gray("· /orchestrator style lead|pipeline · budget claude|balanced|quality")}`,
       `  Planner:  ${this.cfg.planner}`,
       `  Executor: ${this.cfg.executor}`,
       `  Review:   ${this.cfg.review ? "bật" : "tắt"} · tối đa ${this.cfg.maxSteps} bước` +
@@ -1084,7 +1102,15 @@ class App {
 
   async orchestrate(task: string): Promise<void> {
     task = this.prepare(task);
-    if (this.cfg.orchStyle !== "pipeline") {
+    if (this.cfg.orchStyle !== "pipeline" && this.cfg.orchBudget === "eco") {
+      try {
+        return await this.ecoOrchestrate(task);
+      } catch (e) {
+        if (this.abort?.signal.aborted) throw e;
+        out(c.yellow(`  ⎿ Eco lỗi: ${(e as Error).message.slice(0, 140)} · chạy lại kiểu pipeline\n`));
+      }
+    }
+    if (this.cfg.orchStyle !== "pipeline" && this.cfg.orchBudget !== "eco") {
       if (this.leadRef().provider.id === "claude") {
         try {
           return await this.leadOrchestrate(task);
@@ -1194,12 +1220,167 @@ class App {
   }
 
   /** Model dẫn dắt của kiểu lead: auto = planner, riêng Opus thì dùng Sonnet (đỡ hạn mức 5h; Opus vẫn dùng khi đặt rõ). */
-  leadRef(): ModelRef {
+  /**
+   * Kiểu eco: executor (agy) dẫn dắt trong một hội thoại agy liên tục và tự viết hết.
+   * Chỉ gọi Claude khi agy xin tư vấn quyết định khó (khối aic-consult) và để duyệt code dài (đạt/không đạt).
+   */
+  async ecoOrchestrate(task: string): Promise<void> {
+    const lead = this.ref(this.cfg.executor);
+    const lm = formatRef(lead);
+    const p = this.ref(this.cfg.planner);
+    const advisor = p.provider.id === "claude" && /opus/i.test(p.model) ? this.ref("claude:sonnet") : p;
+    const am = formatRef(advisor);
+    const label = `orchestrator eco ${lm} (+${am})`;
+    const short = (m: string) => m.replace(/^(claude|agy):/, "");
+    const s = this.session;
+    const maxConsult = 2;
+    const l = this.ledger();
+    scanConstraints(l, [...this.history, { role: "user", content: task }]);
+    const constraints = constraintList(s.ledger);
+    let resume = s.eco && s.eco.model === lm ? s.eco : undefined;
+    let first: string;
+    if (resume) {
+      const since = this.history.slice(resume.upto);
+      first =
+        (since.length ? `Trong lúc đó hội thoại tiếp tục với model khác:\n${handoffText({ messages: since, summarized: false, recent: since.length, tokens: 0 }, 12000)}\n\n---\n` : "") +
+        `Yêu cầu mới của người dùng:\n${task}`;
+    } else {
+      const { h, packet } = await this.handoff(label, [...this.history, { role: "user", content: task }]);
+      const ctx = handoffText({ ...h, messages: h.messages.slice(0, -1) });
+      first = [packet, ctx ? `Ngữ cảnh hội thoại trước đó:\n${ctx}` : "", `Yêu cầu của người dùng:\n${task}`].filter(Boolean).join("\n\n");
+    }
+    if (constraints) first = `RÀNG BUỘC của người dùng (bắt buộc tuân thủ):\n${constraints}\n\n${first}`;
+    const system = [ECO_SYSTEM.replace("{N}", String(maxConsult)), stylePrompt(this.cfg.style), this.wsNotes(), this.cfg.plannerNotes ? `Chỉ dẫn thêm từ người dùng: ${this.cfg.plannerNotes}` : ""]
+      .filter(Boolean)
+      .join("\n\n");
+
+    this.tracer.begin();
+    this.runLog = [];
+    this.streamedFinal = false;
+    const block = (this.block = new LiveBlock(`Orchestrator eco · ${short(lm)} dẫn · ${short(am)} tư vấn`).start());
+    const sections: Section[] = [];
+    let turn = 0;
+    const leadTurn = async (content: string, what: string): Promise<string> => {
+      turn++;
+      const conv = s.eco && s.eco.model === lm ? s.eco : undefined;
+      const r = await this.runModel({ kind: "step", key: `eco:${turn}`, label: `${short(lm)}: ${what}`, spin: "Đang làm", final: false }, lead, {
+        model: lead.model,
+        system: conv ? undefined : system,
+        messages: [{ role: "user", content }],
+        resume: conv?.conv,
+        prevTotals: conv?.totals,
+        signal: this.abort?.signal,
+      });
+      if (r.sessionId) s.eco = { conv: r.sessionId, model: lm, totals: r.totals, upto: s.eco?.upto ?? this.history.length };
+      const sp = splitNotes(r.text);
+      if (sp.notes.length) addAssumptions(l, sp.notes);
+      sections.push({ title: `${short(lm)} · lượt ${turn}`, meta: this.runLog[this.runLog.length - 1]?.meta, body: sp.text });
+      return sp.text;
+    };
+    let answer = "";
+    let consulted = 0;
+    let note = "";
+    try {
+      if (!resume) s.eco = undefined;
+      answer = await leadTurn(first, "làm việc");
+      for (;;) {
+        const qs = parseConsults(answer);
+        if (!qs.length) break;
+        const parts: string[] = [];
+        for (const q of qs) {
+          if (consulted >= maxConsult) {
+            parts.push(`<consult-result>Hết lượt hỏi; tự quyết định.</consult-result>`);
+            continue;
+          }
+          consulted++;
+          const r = await this.runModel({ kind: "step", key: `consult:${consulted}`, label: `↳ hỏi ${short(am)}: ${q.question.replace(/\s+/g, " ").slice(0, 80)}`, spin: "Đang hỏi chuyên gia", final: false }, advisor, {
+            model: advisor.model,
+            system: "Bạn là chuyên gia tư vấn cho một model khác. Trả lời thẳng quyết định và lý do then chốt, tối đa 150 từ, không viết code dài.",
+            messages: [{ role: "user", content: (constraints ? `Ràng buộc của người dùng:\n${constraints}\n\n` : "") + `Câu hỏi: ${q.question}\n\nDữ kiện:\n${q.context}` }],
+            effort: "low",
+            signal: this.abort?.signal,
+          });
+          sections.push({ title: `Hỏi ${am}`, meta: this.runLog[this.runLog.length - 1]?.meta, body: `**Hỏi:** ${q.question}\n\n${r.text}` });
+          parts.push(`<consult-result>\n${r.text.trim()}\n</consult-result>`);
+        }
+        answer = await leadTurn(parts.join("\n\n") + "\n\nViết tiếp và hoàn thành câu trả lời cuối.", "viết tiếp theo lời khuyên");
+      }
+      // Code dài: Haiku duyệt đạt/không đạt; kiểm cú pháp trên máy trước.
+      for (let round = 1; round <= this.cfg.reviewRounds; round++) {
+        const ck = checkCode(answer);
+        let issues = ck.issues.map((i) => `khối ${i.block} (${i.lang}) lỗi cú pháp: ${i.error}`);
+        if (!issues.length && this.cfg.review && codeLines(answer) >= 25) {
+          const gate = this.haikuOr(lead);
+          const rv = await this.runModel({ kind: "review", key: `review:${round}`, label: `Duyệt lần ${round}`, spin: "Đang duyệt", final: false }, gate, {
+            model: gate.model,
+            system: REVIEW_SHORT,
+            messages: [{ role: "user", content: (constraints ? `RÀNG BUỘC:\n${constraints}\n\n` : "") + `Yêu cầu:\n${task}\n\nCâu trả lời:\n${answer.slice(0, 24000)}` }],
+            maxTokens: 400,
+            effort: "low",
+            signal: this.abort?.signal,
+          });
+          const r = parseReview(rv.text);
+          this.block?.set(`review:${round}`, { state: r.pass ? "done" : "fail", meta: reviewLine(r) });
+          sections.push({ title: `Duyệt lần ${round}`, body: reviewMarkdown(r) });
+          note = r.skipped ? "" : r.pass ? `đạt ${r.score}/10` : `chưa đạt ${r.score}/10`;
+          if (!r.pass && !r.skipped) issues = r.issues.length ? r.issues : ["chưa đạt"];
+        } else if (ck.checked) block.add(`check:${round}`, ck.issues.length ? `Kiểm cú pháp: ${ck.issues.length} lỗi` : `Kiểm cú pháp ${ck.checked} khối code`, ck.issues.length ? "fail" : "done");
+        if (!issues.length) break;
+        answer = await leadTurn(`Người kiểm tra thấy vấn đề:\n${issues.map((i) => `- ${i}`).join("\n")}\nSửa và viết lại BẢN HOÀN CHỈNH câu trả lời cuối (không nhắc việc kiểm tra).`, `sửa ${issues.length} vấn đề`);
+      }
+      answer = answer.replace(/```aic-consult[\s\S]*?```/g, "").trim();
+    } catch (e) {
+      this.block?.finish();
+      this.block = undefined;
+      this.lastRun = { title: `Orchestrator eco · ${task.replace(/\s+/g, " ").slice(0, 60)}`, sections };
+      throw e;
+    }
+    this.collapseBlock(`eco ${turn} lượt · hỏi Claude ${consulted} lần${note ? " · " + note : ""}`);
+    renderMarkdown(answer, "  ", "● ");
+    sections.push({ title: "Câu trả lời cuối", body: answer });
+    this.lastRun = { title: `Orchestrator eco · ${task.replace(/\s+/g, " ").slice(0, 60)}`, sections };
+    this.history.push({ role: "user", content: task }, { role: "assistant", content: answer, model: label });
+    if (s.eco) s.eco.upto = this.history.length;
+    this.afterTurn(label);
+    if (this.cfg.verbose) out(c.gray(`  ⎿ tổng ${fmtSec(this.tracer.totalMs())}\n`));
+  }
+
+  /** claude:haiku nếu dùng được, không thì model dự phòng. */
+  haikuOr(alt: ModelRef): ModelRef {
+    try {
+      const r = this.ref("claude:haiku");
+      if (r.provider.isConfigured()) return r;
+    } catch {
+      /* không có claude */
+    }
+    return alt;
+  }
+
+  /** Tên lead hiển thị: chế độ tiết kiệm tự chọn Haiku/Sonnet theo độ khó. */
+  leadLabel(): string {
+    if (this.cfg.orchBudget === "eco") return `${this.cfg.executor} (eco, hỏi Claude khi khó)`;
+    const p = this.ref(this.cfg.planner);
+    if ((this.cfg.leadModel ?? "auto") === "auto" && (this.cfg.orchBudget ?? "claude") === "claude" && p.provider.id === "claude" && /opus|sonnet/i.test(p.model))
+      return "claude:haiku/sonnet (tự chọn)";
+    return formatRef(this.leadRef());
+  }
+
+  leadRef(task?: string): ModelRef {
     const v = this.cfg.leadModel ?? "auto";
     if (v !== "auto" && v !== "planner") return this.ref(v);
     const p = this.ref(this.cfg.planner);
-    if (v === "auto" && p.provider.id === "claude" && /opus/i.test(p.model)) return this.ref("claude:sonnet");
-    return p;
+    const budget = this.cfg.orchBudget ?? "claude";
+    if (v === "planner" || budget === "quality" || p.provider.id !== "claude") return p;
+    const strong = /opus|sonnet/i.test(p.model);
+    if (budget === "balanced") return /opus/i.test(p.model) ? this.ref("claude:sonnet") : p;
+    // tiết kiệm: việc thường → Haiku dẫn; việc cần suy luận → Sonnet (không vượt planner)
+    if (!strong) return p;
+    if (task === undefined) return this.ref("claude:sonnet");
+    if (isComplexTask(task)) return /opus/i.test(p.model) ? this.ref("claude:sonnet") : p;
+    // đang có phiên lead mạnh hơn thì nối tiếp (rẻ nhờ cache, giữ liền mạch)
+    const cur = this.session.lead?.model;
+    if (cur && /sonnet|opus/.test(cur)) return this.ref(cur);
+    return this.ref("claude:haiku");
   }
 
   /**
@@ -1207,7 +1388,8 @@ class App {
    * giao việc dài cho executor (helper) qua khối aic-delegate. Helper (agy) cũng nối tiếp cuộc hội thoại của nó.
    */
   async leadOrchestrate(task: string): Promise<void> {
-    const planner = this.leadRef();
+    const planner = this.leadRef(task);
+    const saving = (this.cfg.orchBudget ?? "claude") === "claude";
     const helper = this.ref(this.cfg.executor);
     const pm = formatRef(planner);
     const hm = formatRef(helper);
@@ -1216,7 +1398,7 @@ class App {
     const s = this.session;
     const maxRounds = Math.max(1, Math.min(this.cfg.maxSteps, 6));
     const system = [
-      LEAD_SYSTEM.replace("{HELPER}", hm).replace("{ROUNDS}", String(maxRounds)),
+      leadSystem(hm, maxRounds, saving),
       stylePrompt(this.cfg.style),
       this.wsNotes(),
       this.cfg.plannerNotes ? `Chỉ dẫn thêm từ người dùng: ${this.cfg.plannerNotes}` : "",
@@ -1260,8 +1442,9 @@ class App {
         system,
         resume: res?.id,
         cwd: res?.cwd ?? leadCwd(false),
-        // lead suy nghĩ nhiều lượt trong một phiên: mặc định medium cho đỡ token (đặt /effort để đổi)
-        effort: this.cfg.effort ?? "medium",
+        // lead suy nghĩ nhiều lượt trong một phiên: mặc định medium (tiết kiệm: low) cho đỡ token (đặt /effort để đổi)
+        effort: this.cfg.effort ?? (saving ? "low" : "medium"),
+        maxOutput: saving ? 4000 : undefined,
         signal: this.abort?.signal,
         onText: (d) => {
           leadChars += d.length;
@@ -1316,7 +1499,12 @@ class App {
     const drive = async (t: LeadTurn): Promise<LeadTurn> => {
       for (let round = 1; ; round++) {
         const { list } = parseDelegations(t.text, delegated + 1);
-        if (!list.length) return t;
+        if (!list.length) {
+          const more = parseMore(t.text).filter((n) => results.has(n));
+          if (!more.length || round > maxRounds + 2) return t;
+          t = await leadTurn(more.map((n) => `<helper-result n="${n}" full>\n${results.get(n)}\n</helper-result>`).join("\n\n") + "\n\nLàm tiếp.", "xem đủ kết quả helper");
+          continue;
+        }
         if (round > maxRounds) {
           t = await leadTurn("Đã hết số vòng giao việc. Tự hoàn thành phần còn lại và viết câu trả lời cuối ngay, không giao thêm.", "chốt câu trả lời");
           if (parseDelegations(t.text, delegated + 1).list.length) t = { ...t, text: t.text.replace(/```aic-delegate[\s\S]*?```/g, "").trim() };
@@ -1353,7 +1541,7 @@ class App {
           const nn = notesFor.get(d.n) ?? [];
           sections.push({ title: `Giao việc #${d.n} → ${hm}`, meta: this.runLog[this.runLog.length - 1]?.meta, body: `**Việc:** ${d.task}\n\n**Kết quả:**\n\n${text}` });
           parts.push(
-            `<helper-result n="${d.n}">\n${text.length > 40000 ? text.slice(0, 40000) + "\n…(đã cắt)" : text}\n</helper-result>` +
+            `<helper-result n="${d.n}">\n${helperView(d.n, text, saving ? 3500 : 40000)}\n</helper-result>` +
               (nn.length ? `\n(Helper tự giả định: ${nn.join("; ")})` : ""),
           );
         }
@@ -1366,15 +1554,38 @@ class App {
     try {
       let t = await drive(await leadTurn(first, "suy nghĩ"));
       answer = expandHelperRefs(t.text, results);
-      // Cửa cuối: người duyệt độc lập cho câu trả lời dài/có code; chưa đạt thì lead sửa ngay trong phiên của nó.
-      if (this.cfg.review && (reviewWorthy(answer) || constraints)) {
+      // Cửa cuối. Code: kiểm cú pháp thật trên máy (không tốn token); lỗi thì lead giao sửa trong phiên.
+      for (let fixRound = 1; fixRound <= this.cfg.reviewRounds; fixRound++) {
+        const ck = checkCode(answer);
+        if (!ck.issues.length) {
+          if (ck.checked) block.add(`check:${fixRound}`, `Kiểm cú pháp ${ck.checked} khối code`, "done");
+          break;
+        }
+        block.add(`check:${fixRound}`, `Kiểm cú pháp: ${ck.issues.length} lỗi`, "fail");
+        sections.push({ title: `Kiểm cú pháp lần ${fixRound}`, body: ck.issues.map((i) => `- Khối ${i.block} (${i.lang}): ${i.error}`).join("\n") });
+        t = await drive(
+          await leadTurn(
+            `Kiểm cú pháp trên máy báo lỗi trong câu trả lời:\n${ck.issues.map((i) => `- khối ${i.block} (${i.lang}): ${i.error}`).join("\n")}\nSửa (giao helper nếu phần dài) rồi viết lại câu trả lời cuối.`,
+            `sửa lỗi cú pháp (${ck.issues.length})`,
+          ),
+        );
+        answer = expandHelperRefs(t.text, results);
+      }
+      // Người duyệt độc lập: quality = như 0.11; balanced = khi có code/ràng buộc; tiết kiệm = chỉ khi code dài (≥ 25 dòng), Haiku trả đạt/không đạt + lỗi ngắn.
+      const budget = this.cfg.orchBudget ?? "claude";
+      const hasCode = /```/.test(answer);
+      const needGate =
+        this.cfg.review &&
+        reviewWorthy(answer) &&
+        (budget === "quality" ? true : budget === "balanced" ? hasCode || !!constraints : codeLines(answer) >= 25);
+      if (needGate) {
         let best = { answer, score: -1 };
         for (let round = 1; ; round++) {
           const key = `review:${round}`;
-          const gate = this.cheapRef();
+          const gate = saving ? this.haikuOr(helper) : this.cheapRef();
           const rv = await this.runModel({ kind: "review", key, label: `Duyệt lần ${round}`, spin: "Đang duyệt kết quả", final: false }, gate, {
             model: gate.model,
-            system: REVIEW_SYSTEM,
+            system: saving ? REVIEW_SHORT : REVIEW_SYSTEM,
             messages: [
               {
                 role: "user",
@@ -1504,6 +1715,21 @@ class App {
           ? "· planner dẫn dắt trong 1 phiên liên tục, tự viết câu trả lời, giao việc dài cho executor"
           : "· planner lập kế hoạch → executor làm từng bước → duyệt",
       )}`;
+    }
+    if (arg.startsWith("budget")) {
+      const v = arg.slice(6).trim();
+      if (v === "eco" || v === "claude" || v === "balanced" || v === "quality") {
+        this.cfg.orchBudget = v;
+        this.saveCfg();
+      } else if (v) return c.yellow("Dùng /orchestrator budget eco | claude | balanced | quality");
+      const b = this.cfg.orchBudget ?? "claude";
+      const desc = {
+        eco: "agy (executor) dẫn dắt và tự viết, chỉ hỏi Claude Sonnet khi quyết định khó (tối đa 2 lần) và Haiku duyệt code dài",
+        claude: "tiết kiệm token Claude: lead Haiku (việc thường) / Sonnet (việc khó), effort low, giao helper mọi phần viết > 8 dòng, kiểm cú pháp code trên máy, duyệt bằng executor khi có ràng buộc",
+        balanced: "lead Sonnet (planner Opus) effort medium, Haiku duyệt khi có code hoặc ràng buộc",
+        quality: "lead = planner, effort medium, Haiku duyệt mọi câu trả lời dài (như 0.11)",
+      }[b];
+      return `Mức dùng Claude: ${c.bold(b)} ${c.gray("· " + desc)}`;
     }
     if (arg.startsWith("lead")) {
       const v = arg.slice(4).trim();

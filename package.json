@@ -1,6 +1,6 @@
 {
   "name": "ai-centralize",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "CLI chat đa model (Claude + Gemini) có chế độ orchestrator",
   "type": "module",
   "bin": {

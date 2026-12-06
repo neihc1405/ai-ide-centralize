@@ -25,6 +25,8 @@ export interface Session {
   /** Orchestrator kiểu lead: phiên claude của lead (nối tiếp giữa các câu hỏi). */
   lead?: { id: string; model: string; cwd: string; upto: number };
   /** Cuộc hội thoại agy của helper (nối tiếp giữa các lần giao việc). */
+  /** Kiểu eco: agy dẫn dắt, nối tiếp hội thoại agy. */
+  eco?: { conv: string; model: string; totals?: { input: number; output: number; cache: number }; upto: number };
   helper?: { conv: string; model: string; totals?: import("./providers/types.js").Totals };
 }
 

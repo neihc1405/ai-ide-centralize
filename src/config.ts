@@ -77,6 +77,8 @@ export interface Config {
   orchStyle: "lead" | "pipeline";
   /** Model dẫn dắt của kiểu lead: "auto" (planner Opus → Sonnet cho đỡ hạn mức; còn lại = planner) hoặc provider:model. */
   leadModel: string;
+  /** Mức dùng Claude của orchestrator: eco = agy dẫn dắt, claude = tiết kiệm token Claude (mặc định), balanced, quality. */
+  orchBudget: "eco" | "claude" | "balanced" | "quality";
 }
 
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -112,6 +114,7 @@ export const DEFAULT_CONFIG: Config = {
   fallback: "auto",
   orchStyle: "lead",
   leadModel: "auto",
+  orchBudget: "claude",
 };
 
 export const CONFIG_DIR = process.env.AIC_HOME ?? join(homedir(), ".ai-centralize");
