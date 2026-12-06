@@ -73,6 +73,10 @@ export interface Config {
   statusLine?: string;
   /** Model dự phòng khi model đang dùng hết hạn mức/quá tải: "auto" (model của nền tảng kia), "off", hoặc provider:model. */
   fallback: string;
+  /** Kiểu orchestrator: lead (1 model dẫn dắt liên tục, giao việc cho helper) hoặc pipeline (lập kế hoạch → từng bước). */
+  orchStyle: "lead" | "pipeline";
+  /** Model dẫn dắt của kiểu lead: "auto" (planner Opus → Sonnet cho đỡ hạn mức; còn lại = planner) hoặc provider:model. */
+  leadModel: string;
 }
 
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -106,6 +110,8 @@ export const DEFAULT_CONFIG: Config = {
   notify: true,
   notifyAfter: 30,
   fallback: "auto",
+  orchStyle: "lead",
+  leadModel: "auto",
 };
 
 export const CONFIG_DIR = process.env.AIC_HOME ?? join(homedir(), ".ai-centralize");

@@ -62,7 +62,8 @@ def run(cid):
     home = os.path.join(HERE, "homes", f"{TAG}-{cid}")
     shutil.rmtree(home, ignore_errors=True); os.makedirs(home)
     env = dict(os.environ, AIC_HOME=home, PATH=os.path.expanduser("~/.local/bin") + ":" + os.environ["PATH"])
-    inp = "/review off\n" + "\n".join(lines) + "\nexit\n"
+    style = os.environ.get("STYLE")  # lead | pipeline: kiểu orchestrator (0.11+)
+    inp = "/review off\n" + (f"/orchestrator style {style}\n" if style else "") + "\n".join(lines) + "\nexit\n"
     p = subprocess.run(["node", CLI], input=inp, text=True, capture_output=True, env=env, cwd=HERE, timeout=900)
     sess = sorted(glob.glob(os.path.join(home, "sessions", "*.json")))
     ans = ""

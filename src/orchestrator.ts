@@ -168,7 +168,7 @@ export function parsePlan(text: string, maxSteps: number): Plan {
 }
 
 /** Sửa lỗi JSON hay gặp: xuống dòng/tab thô nằm trong chuỗi. */
-function escapeControlCharsInStrings(json: string): string {
+export function escapeControlCharsInStrings(json: string): string {
   let outS = "";
   let inStr = false;
   let esc = false;

@@ -1,4 +1,4 @@
-# ai-centralize (v0.10)
+# ai-centralize (v0.11)
 
 CLI chat trong terminal kiểu Claude Code, chọn được model của **Claude** và **Gemini** (dùng hạn mức gói Pro, không API key):
 
@@ -307,6 +307,35 @@ aic --planner claude:opus --executor agy:gemini-4-carbon-low --orch "..."
 
 ## Orchestrator hoạt động thế nào
 
+Từ 0.11 có hai kiểu (`/orchestrator style lead|pipeline`, mặc định **lead**):
+
+### Kiểu lead (mặc định): một model dẫn dắt liên tục
+
+Ở 0.10, mỗi bước là một lượt gọi riêng, không nhớ gì. Executor chỉ thấy kết quả bước trước đã cắt ngắn, planner không thấy executor làm gì cho tới lúc duyệt, và câu hỏi tiếp theo phải lập kế hoạch lại từ đầu. Vì vậy các model làm việc rời rạc. Kiểu lead sửa như sau:
+
+- **Lead** giữ cả nhiệm vụ trong **một phiên Claude liên tục**: `claude -p --input-format stream-json` sống suốt các vòng giao việc, và `--resume` để nối sang câu hỏi tiếp theo. Lead tự suy nghĩ, quyết định và tự viết câu trả lời.
+- Lead **giao việc dài** (code/test dài, bảng lớn, tài liệu theo dàn ý) cho **helper** (executor, thường là agy Gemini) bằng khối `aic-delegate`. Bản giao việc tự đủ: quyết định của lead và ràng buộc nguyên văn của người dùng.
+- **Helper cũng liền mạch**: aic nối tiếp cuộc hội thoại agy của nó (`agy --conversation`), nên lần giao sau nhớ lần trước, ví dụ "sửa file bạn vừa viết". Phần ngữ cảnh ~19k token của agy được đọc từ cache.
+- Lead **kiểm tra** kết quả helper, giao lại kèm chỉ dẫn sửa nếu sai, rồi chèn nguyên văn bằng `{{helper:n}}`. Không phải chép lại, nên đỡ token đầu ra của model đắt.
+- Câu trả lời dài hoặc có code: một người duyệt độc lập (`claude:haiku`) chấm thêm. Chưa đạt thì **lead sửa ngay trong phiên của nó**.
+- **Model dẫn dắt** (`/orchestrator lead auto|planner|provider:model`): `auto` dùng Sonnet khi planner là Opus, để đỡ hạn mức 5h. Muốn Opus dẫn dắt thì đặt `/orchestrator lead planner`. Lead lỗi (bị từ chối, quá tải) thì aic tự chạy lại bằng pipeline.
+- Khối tiến trình: mỗi lượt lead là một dòng (lead đang làm gì), mỗi việc giao là một dòng `↳ helper: việc · thời gian · token`. Ctrl+O xem từng lượt lead, bản giao và kết quả helper, các lần duyệt.
+
+**Đo thật** trên 3 việc: sửa `calc.py` + viết test; so sánh cache LRU/LFU/TTL; câu hỏi tiếp theo "viết code cho phương án đã chốt". Planner Opus 5.5, executor gemini-4-hydrogen-low.
+"Chi phí Claude" quy theo giá API (Opus $4/$20, Sonnet $2/$10, Haiku $0.1/$0.5 mỗi triệu token) để so được hạn mức giữa các model.
+
+| | Chi phí Claude | Token agy vào (tính đủ) | Thời gian | Giám khảo mù (Opus, /150) |
+|---|---|---|---|---|
+| 0.10 pipeline | 150 | 64k | 101s | 131 |
+| 0.11 lead Opus | 415 | 48k | 283s | – |
+| **0.11 lead auto (Sonnet + duyệt Haiku)** | **84** | **11k** | 124s | **138, thắng 3/3 việc** |
+
+Giám khảo chấm lead tốt hơn ở cả 3 việc. Riêng câu hỏi tiếp theo, lead bám đúng các con số đã chốt ở câu trước (số entry, TTL, jitter).
+`eval/handoff-eval.py` (2 bài orchestrator đổi model giữa chừng, chạy 3 lần): pipeline 6/6. Lead 5/6: một lần Haiku (planner của bài) từ chối nhầm, nay tự chuyển sang pipeline.
+Chạy lại eval: `STYLE=lead|pipeline python3 eval/handoff-eval.py <dist/cli.js> <tag>`.
+
+### Kiểu pipeline (như 0.10)
+
 Khi chạy, mỗi bước là một dòng cập nhật tại chỗ (○ chờ · ✻ đang chạy · ✓ xong); xong thì thu gọn còn
 `● Orchestrator · kế hoạch 3 bước · đạt 9/10 · 19.6s · ctrl+o xem từng bước`, câu trả lời cuối hiện ngay bên dưới.
 Ctrl+O (hoặc `/expand`) mở màn hình chi tiết: kế hoạch, kết quả từng bước, có thể mở/thu gọn từng mục (Enter, `a` = tất cả, `q` đóng).
@@ -345,6 +374,7 @@ src/
   orchestrator.ts    planner → executor → tổng hợp → duyệt
   liveblock.ts       khối tiến trình cập nhật tại chỗ, thu gọn khi xong
   viewer.ts          màn hình chi tiết mở/thu gọn (Ctrl+O)
+  lead.ts            orchestrator kiểu lead: phiên claude liên tục, giao việc aic-delegate, {{helper:n}}
   agent.ts           chế độ agent (claude -p, hỏi phép từng thao tác, plan mode, danh sách việc)
   checkpoint.ts      điểm khôi phục file cho /rewind
   permrules.ts       luật allow/deny kiểu Claude Code

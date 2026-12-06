@@ -49,6 +49,17 @@ export interface ChatRequest {
   onTool?: (e: ToolEvent) => void;
   /** Mức suy nghĩ (--effort của claude/agy). */
   effort?: string;
+  /** Nối tiếp một phiên/cuộc hội thoại của CLI (agy --conversation): chỉ gửi tin mới. */
+  resume?: string;
+  /** Tổng token luỹ kế của cuộc hội thoại tới lần trước (agy báo usage luỹ kế khi nối tiếp). */
+  prevTotals?: Totals;
+}
+
+/** Token luỹ kế thô của một cuộc hội thoại agy. */
+export interface Totals {
+  input: number;
+  output: number;
+  cache: number;
 }
 
 export interface ChatResult {
@@ -56,6 +67,10 @@ export interface ChatResult {
   usage: Usage;
   /** Thời gian xử lý phía API (nếu CLI báo), để tách khỏi thời gian khởi động CLI. */
   apiMs?: number;
+  /** Id phiên/cuộc hội thoại của CLI (để nối tiếp lần sau). */
+  sessionId?: string;
+  /** Token luỹ kế thô của cuộc hội thoại (agy). */
+  totals?: Totals;
 }
 
 export interface Provider {

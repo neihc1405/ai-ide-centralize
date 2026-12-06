@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { findCommand, flattenMessages, runProcess } from "./subprocess.js";
-import type { ChatRequest, ChatResult, Provider, Usage } from "./types.js";
+import type { ChatRequest, ChatResult, Provider, Totals, Usage } from "./types.js";
 import { refreshAgy } from "../quota.js";
 
 /**
@@ -83,6 +83,9 @@ export class AgyCliProvider implements Provider {
         a.replace("{prompt}", () => prompt).replace("{model}", () => req.model).replace("{mode}", () => agyMode),
       );
     if (req.effort && !args.includes("--effort")) args.push("--effort", req.effort);
+    if (req.resume) args.push("--conversation", req.resume);
+    let conv: string | undefined;
+    let totals: Totals | undefined;
     const json = args.includes("stream-json");
 
     let buf = "";
@@ -95,7 +98,10 @@ export class AgyCliProvider implements Provider {
     const started = new Set<string>();
     const finished = new Set<string>();
 
+    /** Hook của người dùng (plugin agy) có thể chèn tin hệ thống sau câu trả lời và model viết thêm: bỏ phần đó. */
+    let cutAt: number | undefined;
     const emitText = (t: string) => {
+      if (cutAt !== undefined) return;
       text += t;
       req.onText?.(t);
     };
@@ -108,8 +114,12 @@ export class AgyCliProvider implements Provider {
       } catch {
         return;
       }
+      if (typeof ev.conversation_id === "string") conv = ev.conversation_id;
+      if (typeof ev.result?.conversation_id === "string") conv = ev.result.conversation_id;
       const su = ev.step_update;
       if (ev.event === "step_update" && su) {
+        if ((su.step_type === "system_message" || su.step_type === "user_input") && lastTextStep !== undefined && su.step_index > lastTextStep && text.trim())
+          cutAt ??= text.length;
         if (typeof su.text_delta === "string" && su.step_type === "agent_response") {
           if (lastTextStep !== undefined && su.step_index !== lastTextStep && text && !text.endsWith("\n\n"))
             emitText(text.endsWith("\n") ? "\n" : "\n\n");
@@ -136,7 +146,22 @@ export class AgyCliProvider implements Provider {
       } else if (ev.event === "result" && ev.result) {
         const r = ev.result;
         if (typeof r.response === "string") final = r.response;
-        if (r.usage) {
+        if (r.usage && req.resume) {
+          // nối tiếp: agy báo usage LUỸ KẾ của cả cuộc hội thoại → lấy phần chênh so với lần trước
+          const t: Totals = {
+            input: r.usage.input_tokens ?? 0,
+            output: (r.usage.output_tokens ?? 0) + (r.usage.thinking_tokens ?? 0),
+            cache: r.usage.cache_read_tokens ?? 0,
+          };
+          totals = t;
+          const p = req.prevTotals ?? { input: 0, output: 0, cache: 0 };
+          usage = { inputTokens: Math.max(0, t.input - p.input), outputTokens: Math.max(0, t.output - p.output), cachedTokens: Math.max(0, t.cache - p.cache) };
+        } else if (r.usage) {
+          totals = {
+            input: r.usage.input_tokens ?? 0,
+            output: (r.usage.output_tokens ?? 0) + (r.usage.thinking_tokens ?? 0),
+            cache: r.usage.cache_read_tokens ?? 0,
+          };
           // input_tokens thường không gồm phần cache; nếu lớn hơn cache thì coi như đã gồm và trừ ra.
           const inp = r.usage.input_tokens ?? 0;
           const cached = r.usage.cache_read_tokens ?? 0;
@@ -175,9 +200,11 @@ export class AgyCliProvider implements Provider {
     if (!text && final) emitText(final);
     const est = (s: string) => Math.ceil(s.length / 4);
     return {
-      text: (final ?? text).trim(),
+      text: (cutAt !== undefined ? text : (final ?? text)).trim(),
       usage: usage ?? { inputTokens: est(prompt) + 19000, outputTokens: est(text) },
       apiMs,
+      sessionId: conv,
+      totals,
     };
   }
 }

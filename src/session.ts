@@ -22,6 +22,10 @@ export interface Session {
   ledger?: import("./ledger.js").Ledger;
   /** Số tin trong history lúc lượt agent gần nhất kết thúc (agent tự nhớ phần trước đó). */
   agentUpto?: number;
+  /** Orchestrator kiểu lead: phiên claude của lead (nối tiếp giữa các câu hỏi). */
+  lead?: { id: string; model: string; cwd: string; upto: number };
+  /** Cuộc hội thoại agy của helper (nối tiếp giữa các lần giao việc). */
+  helper?: { conv: string; model: string; totals?: import("./providers/types.js").Totals };
 }
 
 export const wsOf = (s: Session) => s.workspace ?? "default";

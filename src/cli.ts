@@ -17,7 +17,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import * as rlp from "node:readline/promises";
-import { parseReview, REVIEW_SYSTEM, reviewLine, reviewMarkdown, runOrchestrated, stepLabel, type Phase, type Plan } from "./orchestrator.js";
+import { parseReview, REVIEW_SYSTEM, reviewLine, reviewMarkdown, reviewWorthy, runOrchestrated, stepLabel, type Phase, type Plan } from "./orchestrator.js";
 
 /** Câu hỏi ngắn, không phải việc viết/sửa/thiết kế: bỏ bước lập kế hoạch (đỡ 1 lượt model mạnh). */
 function isSimpleTask(task: string): boolean {
@@ -34,6 +34,7 @@ import { pick } from "./picker.js";
 import { c, cols, fit, fmtNum, fmtSec, out, promptBar, turnFooter } from "./ui.js";
 import { quotaLeft, quotaLine, quotaReport, refreshAgy } from "./quota.js";
 import { Checkpoints } from "./checkpoint.js";
+import { expandHelperRefs, helperBrief, LEAD_SYSTEM, leadCwd, LeadSession, parseDelegations, type LeadTurn } from "./lead.js";
 import { customStyles, newStyle, stylePrompt } from "./styles.js";
 import { suggestRule } from "./permrules.js";
 import { notify, runCommand, runHooks } from "./hooks.js";
@@ -346,7 +347,9 @@ class App {
 
   /** Model đang dùng theo chế độ (để hiện % hạn mức). */
   modelsInUse(): string[] {
-    return this.cfg.mode === "chat" ? [this.cfg.model] : this.cfg.mode === "agent" ? [this.agentModel()] : [this.cfg.planner, this.cfg.executor];
+    if (this.cfg.mode === "chat") return [this.cfg.model];
+    if (this.cfg.mode === "agent") return [this.agentModel()];
+    return [this.leadActive() ? formatRef(this.leadRef()) : this.cfg.planner, this.cfg.executor];
   }
 
   /** 2 dòng dưới ô nhập: chế độ (màu) và workspace · ngữ cảnh · % hạn mức 5h/7d. */
@@ -355,7 +358,11 @@ class App {
       this.cfg.mode === "chat"
         ? c.orange(`⏵ chat · ${this.cfg.model}`)
         : this.cfg.mode === "orchestrator"
-          ? c.yellow(`⏵⏵ orchestrator${this.cfg.preset ? " " + this.cfg.preset : ""} · ${this.cfg.planner} → ${this.cfg.executor}`)
+          ? c.yellow(
+              this.leadActive()
+                ? `⏵⏵ orchestrator${this.cfg.preset ? " " + this.cfg.preset : ""} · lead ${formatRef(this.leadRef())} · helper ${this.cfg.executor}`
+                : `⏵⏵ orchestrator${this.cfg.preset ? " " + this.cfg.preset : ""} · ${this.cfg.planner} → ${this.cfg.executor}`,
+            )
           : this.cfg.agentPerm === "edit"
             ? c.magenta(`⏵⏵⏵ agent · tự sửa file · ${this.agentModel()}`)
             : this.cfg.agentPerm === "plan"
@@ -702,7 +709,7 @@ class App {
     const tokens = `in ${fmtNum(res.usage.inputTokens)} · out ${fmtNum(res.usage.outputTokens)}`;
     this.runLog.push({ title: phase.label, meta: `${model} · ${fmtSec(wall)} · ${tokens}`, body: res.text });
     if (block) {
-      block.set(key, { state: "done", meta: this.cfg.verbose ? `${model} · ${tokens}` : model });
+      block.set(key, { state: "done", meta: this.cfg.verbose || key.startsWith("d:") ? `${model.replace(/^(claude|agy):/, "")} · ${tokens}` : model });
       return res;
     }
     if (!md && show && res.text) {
@@ -944,6 +951,7 @@ class App {
         (this.addDirs.length ? c.gray(` · thêm ${this.addDirs.length} thư mục`) : ""),
       `Style:    ${this.cfg.style} · dự phòng ${this.cfg.fallback} · thông báo ${this.cfg.notify ? `≥${this.cfg.notifyAfter}s` : "tắt"}${this.cfg.statusLine ? " · statusline" : ""}`,
       `Orchestrator${this.cfg.preset ? ` (preset ${c.bold(this.cfg.preset)})` : ""}:`,
+      `  Kiểu:     ${this.leadActive() ? `lead (${formatRef(this.leadRef())} dẫn dắt, giao việc cho executor)` : "pipeline"} ${c.gray("· /orchestrator style lead|pipeline")}`,
       `  Planner:  ${this.cfg.planner}`,
       `  Executor: ${this.cfg.executor}`,
       `  Review:   ${this.cfg.review ? "bật" : "tắt"} · tối đa ${this.cfg.maxSteps} bước` +
@@ -1076,6 +1084,21 @@ class App {
 
   async orchestrate(task: string): Promise<void> {
     task = this.prepare(task);
+    if (this.cfg.orchStyle !== "pipeline") {
+      if (this.leadRef().provider.id === "claude") {
+        try {
+          return await this.leadOrchestrate(task);
+        } catch (e) {
+          if (this.abort?.signal.aborted) throw e;
+          // lead lỗi (từ chối, quá tải…): chạy lại bằng pipeline để vẫn có câu trả lời
+          out(c.yellow(`  ⎿ Lead lỗi: ${(e as Error).message.slice(0, 140)} · chạy lại kiểu pipeline\n`));
+        }
+      }
+      if (!this.warnedLead) {
+        this.warnedLead = true;
+        out(c.gray("  ⎿ Kiểu lead cần planner là Claude (phiên liên tục qua claude -p); planner hiện là agy nên dùng kiểu pipeline.\n"));
+      }
+    }
     const planner = this.ref(this.cfg.planner);
     const executor = this.ref(this.cfg.executor);
     const label = `orchestrator ${formatRef(planner)} → ${formatRef(executor)}`;
@@ -1159,6 +1182,250 @@ class App {
     if (this.cfg.verbose) out(c.gray(`  ⎿ tổng ${fmtSec(this.tracer.totalMs())}\n`));
   }
 
+  warnedLead = false;
+
+  /** Orchestrator đang chạy kiểu lead (cần lead là Claude). */
+  leadActive(): boolean {
+    try {
+      return this.cfg.orchStyle !== "pipeline" && this.leadRef().provider.id === "claude";
+    } catch {
+      return false;
+    }
+  }
+
+  /** Model dẫn dắt của kiểu lead: auto = planner, riêng Opus thì dùng Sonnet (đỡ hạn mức 5h; Opus vẫn dùng khi đặt rõ). */
+  leadRef(): ModelRef {
+    const v = this.cfg.leadModel ?? "auto";
+    if (v !== "auto" && v !== "planner") return this.ref(v);
+    const p = this.ref(this.cfg.planner);
+    if (v === "auto" && p.provider.id === "claude" && /opus/i.test(p.model)) return this.ref("claude:sonnet");
+    return p;
+  }
+
+  /**
+   * Orchestrator kiểu lead: planner (Claude) giữ cả nhiệm vụ trong một phiên liên tục, tự suy nghĩ và viết câu trả lời,
+   * giao việc dài cho executor (helper) qua khối aic-delegate. Helper (agy) cũng nối tiếp cuộc hội thoại của nó.
+   */
+  async leadOrchestrate(task: string): Promise<void> {
+    const planner = this.leadRef();
+    const helper = this.ref(this.cfg.executor);
+    const pm = formatRef(planner);
+    const hm = formatRef(helper);
+    const label = `orchestrator ${pm} → ${hm}`;
+    const short = (m: string) => m.replace(/^(claude|agy):/, "");
+    const s = this.session;
+    const maxRounds = Math.max(1, Math.min(this.cfg.maxSteps, 6));
+    const system = [
+      LEAD_SYSTEM.replace("{HELPER}", hm).replace("{ROUNDS}", String(maxRounds)),
+      stylePrompt(this.cfg.style),
+      this.wsNotes(),
+      this.cfg.plannerNotes ? `Chỉ dẫn thêm từ người dùng: ${this.cfg.plannerNotes}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    // Nối tiếp phiên lead nếu cùng model; không thì bàn giao (tóm tắt + sổ nhiệm vụ) như các chế độ khác.
+    const l = this.ledger();
+    scanConstraints(l, [...this.history, { role: "user", content: task }]);
+    let resume = s.lead && s.lead.model === pm ? s.lead : undefined;
+    const freshFirst = async (): Promise<string> => {
+      const { h, packet } = await this.handoff(label, [...this.history, { role: "user", content: task }]);
+      const ctx = handoffText({ ...h, messages: h.messages.slice(0, -1) });
+      return [packet, ctx ? `Ngữ cảnh hội thoại trước đó:\n${ctx}` : "", `Yêu cầu của người dùng:\n${task}`].filter(Boolean).join("\n\n");
+    };
+    let first: string;
+    if (resume) {
+      const since = this.history.slice(resume.upto);
+      first =
+        (since.length
+          ? `Trong lúc đó hội thoại tiếp tục với model khác:\n${handoffText({ messages: since, summarized: false, recent: since.length, tokens: 0 }, 12000)}\n\n---\n`
+          : "") + `Yêu cầu mới của người dùng:\n${task}`;
+    } else first = await freshFirst();
+
+    this.tracer.begin();
+    this.runLog = [];
+    this.streamedFinal = false;
+    const block = (this.block = new LiveBlock(`Orchestrator · lead ${short(pm)} · helper ${short(hm)}`).start());
+    const sections: Section[] = [];
+    const results = new Map<number, string>();
+    const notesFor = new Map<number, string[]>();
+    const constraints = constraintList(s.ledger);
+    let turnNo = 0;
+    let delegated = 0;
+    let leadChars = 0;
+
+    const mkSession = (res?: typeof resume) =>
+      new LeadSession({
+        model: planner.model,
+        system,
+        resume: res?.id,
+        cwd: res?.cwd ?? leadCwd(false),
+        // lead suy nghĩ nhiều lượt trong một phiên: mặc định medium cho đỡ token (đặt /effort để đổi)
+        effort: this.cfg.effort ?? "medium",
+        signal: this.abort?.signal,
+        onText: (d) => {
+          leadChars += d.length;
+          block.set(`lead:${turnNo}`, { meta: `${pm} · ${fmtNum(leadChars)} ký tự` });
+        },
+      });
+    let sess = mkSession(resume);
+
+    /** Một lượt của lead: hiện dòng "lead suy nghĩ", ghi token/thời gian. */
+    const leadTurn = async (content: string, what: string): Promise<LeadTurn> => {
+      turnNo++;
+      leadChars = 0;
+      const key = `lead:${turnNo}`;
+      block.add(key, `${short(pm)}: ${what}`, "run");
+      block.set(key, { meta: pm });
+      let t: LeadTurn;
+      try {
+        t = await sess.send(content);
+      } catch (e) {
+        // phiên cũ không mở lại được (thư mục tạm bị dọn…): bắt đầu phiên mới có bàn giao đầy đủ
+        if (turnNo === 1 && resume && !this.abort?.signal.aborted) {
+          sess.close();
+          resume = undefined;
+          s.lead = undefined;
+          sess = mkSession();
+          t = await sess.send(await freshFirst());
+        } else {
+          block.set(key, { state: "fail" });
+          throw e;
+        }
+      }
+      const { thought, list } = parseDelegations(t.text, delegated + 1);
+      const line = (list.length ? thought : "viết câu trả lời").split("\n").find((x) => x.trim()) ?? what;
+      const tokens = `in ${fmtNum(t.usage.inputTokens)} · cache ${fmtNum(t.usage.cachedTokens ?? 0)} · out ${fmtNum(t.usage.outputTokens)}`;
+      block.set(key, { state: "done", label: `${short(pm)}: ${line.replace(/\s+/g, " ").slice(0, 90)}`, meta: this.cfg.verbose ? tokens : `out ${fmtNum(t.usage.outputTokens)}` });
+      this.usage.add(pm, t.usage);
+      this.tracer.add({
+        phase: `Lead ${turnNo}`,
+        model: pm,
+        wallMs: t.wallMs,
+        apiMs: t.apiMs,
+        inputTokens: t.usage.inputTokens,
+        outputTokens: t.usage.outputTokens,
+        cachedTokens: t.usage.cachedTokens,
+        chars: t.text.length,
+      });
+      sections.push({ title: `Lead · lượt ${turnNo}`, meta: `${pm} · ${fmtSec(t.wallMs)} · ${tokens}`, body: t.text });
+      return t;
+    };
+
+    /** Chạy các khối giao việc cho tới khi lead viết câu trả lời cuối. */
+    const drive = async (t: LeadTurn): Promise<LeadTurn> => {
+      for (let round = 1; ; round++) {
+        const { list } = parseDelegations(t.text, delegated + 1);
+        if (!list.length) return t;
+        if (round > maxRounds) {
+          t = await leadTurn("Đã hết số vòng giao việc. Tự hoàn thành phần còn lại và viết câu trả lời cuối ngay, không giao thêm.", "chốt câu trả lời");
+          if (parseDelegations(t.text, delegated + 1).list.length) t = { ...t, text: t.text.replace(/```aic-delegate[\s\S]*?```/g, "").trim() };
+          return t;
+        }
+        delegated += list.length;
+        const parts: string[] = [];
+        for (const d of list) {
+          const key = `d:${d.n}`;
+          const prevConv = s.helper && s.helper.model === hm ? s.helper.conv : undefined;
+          let text: string;
+          try {
+            const r = await this.runModel(
+              { kind: "step", key, label: `↳ ${short(hm)}: ${d.task.replace(/\s+/g, " ").slice(0, 80)}`, spin: "Helper đang làm", final: false },
+              helper,
+              {
+                model: helper.model,
+                messages: [{ role: "user", content: helperBrief(d, constraints) }],
+                resume: prevConv,
+                prevTotals: prevConv ? s.helper?.totals : undefined,
+                signal: this.abort?.signal,
+              },
+            );
+            if (r.sessionId) s.helper = { conv: r.sessionId, model: hm, totals: r.totals };
+            const sp = splitNotes(r.text);
+            if (sp.notes.length) addAssumptions(l, sp.notes);
+            text = sp.text;
+            notesFor.set(d.n, sp.notes);
+          } catch (e) {
+            if (this.abort?.signal.aborted) throw e;
+            text = `LỖI: helper không chạy được (${(e as Error).message.slice(0, 200)}). Hãy tự làm phần này.`;
+          }
+          results.set(d.n, text);
+          const nn = notesFor.get(d.n) ?? [];
+          sections.push({ title: `Giao việc #${d.n} → ${hm}`, meta: this.runLog[this.runLog.length - 1]?.meta, body: `**Việc:** ${d.task}\n\n**Kết quả:**\n\n${text}` });
+          parts.push(
+            `<helper-result n="${d.n}">\n${text.length > 40000 ? text.slice(0, 40000) + "\n…(đã cắt)" : text}\n</helper-result>` +
+              (nn.length ? `\n(Helper tự giả định: ${nn.join("; ")})` : ""),
+          );
+        }
+        t = await leadTurn(parts.join("\n\n") + "\n\nKiểm tra kết quả rồi làm tiếp: giao thêm nếu cần, hoặc viết câu trả lời cuối.", "kiểm tra kết quả helper");
+      }
+    };
+
+    let answer = "";
+    let note = "";
+    try {
+      let t = await drive(await leadTurn(first, "suy nghĩ"));
+      answer = expandHelperRefs(t.text, results);
+      // Cửa cuối: người duyệt độc lập cho câu trả lời dài/có code; chưa đạt thì lead sửa ngay trong phiên của nó.
+      if (this.cfg.review && (reviewWorthy(answer) || constraints)) {
+        let best = { answer, score: -1 };
+        for (let round = 1; ; round++) {
+          const key = `review:${round}`;
+          const gate = this.cheapRef();
+          const rv = await this.runModel({ kind: "review", key, label: `Duyệt lần ${round}`, spin: "Đang duyệt kết quả", final: false }, gate, {
+            model: gate.model,
+            system: REVIEW_SYSTEM,
+            messages: [
+              {
+                role: "user",
+                content: (constraints ? `RÀNG BUỘC của người dùng (kiểm từng cái):\n${constraints}\n\n` : "") + `Yêu cầu của người dùng:\n${task}\n\nCâu trả lời cần duyệt:\n${answer.slice(0, 24000)}`,
+              },
+            ],
+            maxTokens: 1024,
+            effort: "low",
+            signal: this.abort?.signal,
+          });
+          const r = parseReview(rv.text);
+          block.set(key, { state: r.pass ? "done" : "fail", meta: reviewLine(r) });
+          sections.push({ title: `Duyệt lần ${round}`, body: reviewMarkdown(r) });
+          const prev = best.score;
+          if (r.score > best.score) best = { answer, score: r.score };
+          note = r.skipped ? "" : r.pass ? `đạt ${r.score}/10` : `chưa đạt ${r.score}/10`;
+          if (r.pass || r.skipped || round > this.cfg.reviewRounds || (round > 1 && r.score <= prev)) {
+            if (!r.pass && !r.skipped) {
+              answer = best.answer;
+              if (r.issues.length) note += ` · còn lưu ý: ${r.issues.slice(0, 1).join("")}`;
+            }
+            break;
+          }
+          t = await drive(
+            await leadTurn(
+              `Người duyệt độc lập chấm ${r.score}/10. Vấn đề:\n${r.issues.map((i) => `- ${i}`).join("\n") || "- (không nêu)"}\nCách sửa: ${r.fix || "sửa các vấn đề trên"}\n\nViết lại BẢN HOÀN CHỈNH câu trả lời cuối (giao helper nếu cần).`,
+              `sửa theo người duyệt (${r.issues.length} vấn đề)`,
+            ),
+          );
+          answer = expandHelperRefs(t.text, results);
+        }
+      }
+    } catch (e) {
+      sess.close();
+      this.block?.finish();
+      this.block = undefined;
+      this.lastRun = { title: `Orchestrator · ${task.replace(/\s+/g, " ").slice(0, 60)}`, sections };
+      throw e;
+    }
+    sess.close();
+    const turns = turnNo;
+    this.collapseBlock(`lead ${turns} lượt · giao ${delegated} việc${note ? " · " + note : ""}`);
+    renderMarkdown(answer, "  ", "● ");
+    sections.push({ title: "Câu trả lời cuối", body: answer });
+    this.lastRun = { title: `Orchestrator · ${task.replace(/\s+/g, " ").slice(0, 60)}`, sections };
+    this.history.push({ role: "user", content: task }, { role: "assistant", content: answer, model: label });
+    if (sess.sessionId) s.lead = { id: sess.sessionId, model: pm, cwd: resume?.cwd ?? leadCwd(false), upto: this.history.length };
+    this.afterTurn(label);
+    if (this.cfg.verbose) out(c.gray(`  ⎿ tổng ${fmtSec(this.tracer.totalMs())}\n`));
+  }
+
   applyPreset(name: string): string {
     const p = allPresets(this.cfg)[name];
     if (!p) return c.yellow(`Không có preset "${name}". Gõ /orchestrator để xem.`);
@@ -1226,6 +1493,26 @@ class App {
   /** Menu orchestrator: chọn preset, tạo mới, sửa, xoá. */
   async orchestratorMenu(arg: string): Promise<string> {
     const presets = allPresets(this.cfg);
+    if (arg.startsWith("style")) {
+      const v = arg.slice(5).trim();
+      if (v === "lead" || v === "pipeline") {
+        this.cfg.orchStyle = v;
+        this.saveCfg();
+      } else if (v) return c.yellow("Dùng /orchestrator style lead | pipeline");
+      return `Kiểu orchestrator: ${c.bold(this.cfg.orchStyle)} ${c.gray(
+        this.cfg.orchStyle === "lead"
+          ? "· planner dẫn dắt trong 1 phiên liên tục, tự viết câu trả lời, giao việc dài cho executor"
+          : "· planner lập kế hoạch → executor làm từng bước → duyệt",
+      )}`;
+    }
+    if (arg.startsWith("lead")) {
+      const v = arg.slice(4).trim();
+      if (v) {
+        this.cfg.leadModel = v === "auto" || v === "planner" ? v : formatRef(this.ref(v));
+        this.saveCfg();
+      }
+      return `Model dẫn dắt (kiểu lead): ${c.bold(this.cfg.leadModel)} → ${formatRef(this.leadRef())} ${c.gray("· /orchestrator lead auto|planner|provider:model (auto: planner Opus thì dùng Sonnet cho đỡ hạn mức)")}`;
+    }
     if (arg) return this.applyPreset(arg);
     if (!stdin.isTTY) {
       return Object.entries(presets)
